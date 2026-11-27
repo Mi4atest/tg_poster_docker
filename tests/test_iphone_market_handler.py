@@ -2,6 +2,7 @@ from datetime import datetime
 
 from app.bot.handlers.iphone_market_price import (
     _cancel_keyboard,
+    _chart_keyboard,
     _compact_listing_title,
     _history_models_keyboard,
     _history_skus_keyboard,
@@ -57,8 +58,8 @@ def test_market_result_is_short_and_clear():
     assert "iPhone 13 mini 128 ГБ, б/у" in text
     assert "25 000 ₽–29 000 ₽" in text
     assert "Медиана: <b>27 000 ₽</b>" in text
-    assert "Учтено: 34 из 57" in text
-    assert "Отсеяно: 23" in text
+    assert "Выборка: 34 из 57 · отсеяно 23 (выбросов 2)" in text
+    assert "Ценовых выбросов среди подходящих:" not in text
     assert "Частные продавцы" in text
     assert "Магазины" in text
     assert "(МСК)" in text
@@ -145,7 +146,7 @@ def test_soft_result_shows_orientir_warning():
     assert "Ориентир по цене" in text
     assert "95 000 ₽" in text
     assert "Мало объявлений" in text
-    assert "Отсеяно: 23" in text
+    assert "Выборка: 7 из 30 · отсеяно 23" in text
 
 
 def test_stale_result_has_explicit_warning():
@@ -430,7 +431,7 @@ def test_listing_line_and_saved_report_drop_iphone_prefix():
     assert "Чехол для iPhone 11 Pro" in rejected_block
     assert 'href="https://www.avito.ru/moskva/telefony/case_1"' in rejected_block
     assert rejected_block.count("<a ") >= 1
-    assert "Отсеяно:" in text
+    assert "Выборка: 2 из 4 · отсеяно 2" in text
     assert "iPhone 11 Pro, 64 ГБ" not in text
     assert "Выдача Avito" not in text
     line = _listing_line(
@@ -665,3 +666,46 @@ def test_failed_live_refresh_keeps_old_data_date_and_explains():
     assert "Живой запрос" in text
     assert "01.09.26" in text
     assert "не дал новую выборку" in text
+
+
+def test_compact_card_shows_trend_and_shop_delta_and_chart_button():
+    from datetime import date
+
+    query = parse_iphone_market_query("15 pro max 256")
+    estimate = MarketPriceEstimate(
+        query=query,
+        region="Россия",
+        total_count=30,
+        matched_count=18,
+        used_count=16,
+        outlier_count=2,
+        summary=PriceSummary(16, 44_000, 42_990, 47_490),
+        private_summary=None,
+        business_summary=None,
+        fetched_at=datetime(2026, 11, 27, 9, 32),
+        snapshot_id=77,
+    )
+    daily = [
+        {"observed_on": date(2026, 11, 17), "quality": "ok", "median_rub": 50_000, "q25_rub": 49_000, "q75_rub": 52_248, "used_count": 12},
+        {"observed_on": date(2026, 11, 26), "quality": "ok", "median_rub": 45_995, "q25_rub": 39_490, "q75_rub": 49_490, "used_count": 16},
+        {"observed_on": date(2026, 11, 27), "quality": "ok", "median_rub": 44_000, "q25_rub": 42_990, "q75_rub": 47_490, "used_count": 16},
+    ]
+    text = format_market_estimate(
+        estimate,
+        shop_range=ShopPriceRange(count=3, min_rub=53_900, max_rub=54_900),
+        daily_points=daily,
+    )
+    assert "В магазине (3 шт): <b>53 900 ₽–54 900 ₽</b> (+24% к медиане)" in text
+    assert "Тренд: <b>−6 000 ₽ (−12%)</b> за 10 дн · ко вчера −1 995 ₽" in text
+    assert "Выборка: 16 из 30 · отсеяно 14 (выбросов 2)" in text
+
+    kb = _result_keyboard(history_page="m:2", snapshot_id=77)
+    pairs = [(b.text, b.callback_data) for row in kb.inline_keyboard for b in row]
+    assert pairs[0] == ("📈 График и архив", "avito_market_chart:77:30d")
+    assert pairs[1] == ("⬅️ Назад", "avito_market_hist:m:2")
+
+    chart_kb = _chart_keyboard(77, "90d")
+    chart_pairs = [(b.text, b.callback_data) for row in chart_kb.inline_keyboard for b in row]
+    assert ("· 90д ·", "avito_market_chart:77:90d") in chart_pairs
+    assert ("✖️ Закрыть график", "avito_market_chart_close") in chart_pairs
+    assert all(len((cb or "").encode("utf-8")) <= 64 for _, cb in chart_pairs)

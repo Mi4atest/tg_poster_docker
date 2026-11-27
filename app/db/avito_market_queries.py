@@ -135,7 +135,7 @@ def list_market_daily(
     model: str,
     memory_gb: int,
     *,
-    days: int = MARKET_DAILY_DAYS,
+    days: Optional[int] = MARKET_DAILY_DAYS,
     region: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     db = SessionLocal()
@@ -146,12 +146,10 @@ def list_market_daily(
         )
         if region:
             query = query.filter(AvitoMarketDaily.region == str(region))
-        since = observed_on_msk(_utcnow()) - timedelta(days=max(1, int(days)) - 1)
-        rows = (
-            query.filter(AvitoMarketDaily.observed_on >= since)
-            .order_by(AvitoMarketDaily.observed_on.asc())
-            .all()
-        )
+        if days is not None:
+            since = observed_on_msk(_utcnow()) - timedelta(days=max(1, int(days)) - 1)
+            query = query.filter(AvitoMarketDaily.observed_on >= since)
+        rows = query.order_by(AvitoMarketDaily.observed_on.asc()).all()
         return [_daily_dict(row) for row in rows]
     finally:
         db.close()

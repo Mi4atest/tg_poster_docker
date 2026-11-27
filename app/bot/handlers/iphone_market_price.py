@@ -1,6 +1,7 @@
 """Однострочная оценка рынка б/у iPhone по Avito."""
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 import re
@@ -12,7 +13,14 @@ from aiogram.enums import ChatAction, ParseMode
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputMediaPhoto,
+    Message,
+)
 
 from app.config.settings import (
     AVITO_MARKET_CACHE_TTL_SEC,
@@ -20,7 +28,13 @@ from app.config.settings import (
     AVITO_MARKET_MIN_REQUEST_INTERVAL_SEC,
     AVITO_MARKET_REGION,
 )
-from app.bot.utils.market_daily_formatter import format_market_daily_html
+from app.bot.utils.market_chart_renderer import render_market_chart_png
+from app.bot.utils.market_daily_formatter import (
+    format_market_chart_caption,
+    format_market_daily_html,
+    format_market_trend_line,
+    format_shop_vs_market_suffix,
+)
 from app.db.avito_market_watchlist_queries import ShopPriceRange, get_used_shop_price_range
 from app.db.avito_market_queries import list_market_daily
 from app.db.database import run_db
@@ -39,6 +53,15 @@ from app.utils.iphone_market_query import (
     parse_iphone_market_query,
 )
 from app.utils.iphone_parser import get_model_display_name, sort_models_for_display
+from app.utils.market_daily import (
+    CHART_PERIODS,
+    CHART_PERIOD_ALL,
+    CHART_PERIOD_BUTTONS,
+    CHART_PERIOD_DAYS,
+    MARKET_DAILY_DAYS,
+    aggregate_market_points,
+    normalize_chart_period,
+)
 from app.utils.price_stats import PriceSummary
 
 
@@ -72,10 +95,20 @@ def _result_keyboard(
     *,
     history_page: int | str | None = None,
     offer_watchlist: bool = False,
+    snapshot_id: int | None = None,
 ) -> InlineKeyboardMarkup:
     """Назад на один шаг внутри блока, не сразу в меню Товары."""
+    rows: list[list[InlineKeyboardButton]] = []
+    if snapshot_id is not None:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="📈 График и архив",
+                    callback_data=f"avito_market_chart:{int(snapshot_id)}:30d",
+                )
+            ]
+        )
     if history_page is None:
-        rows = []
         if offer_watchlist:
             rows.append(
                 [
@@ -99,24 +132,50 @@ def _result_keyboard(
         back = "avito_market_start"
     else:
         back = _history_back_callback(history_page)
-        rows = [
+        rows.append(
             [
                 InlineKeyboardButton(
                     text="⬅️ Назад",
                     callback_data=back,
                 )
             ]
-        ]
+        )
     # region agent log
     agent_dbg(
         "D",
         "iphone_market_price.py:_result_keyboard",
         "result keyboard back target",
-        {"history_page": history_page, "back": back},
+        {"history_page": history_page, "back": back, "snapshot_id": snapshot_id},
         run_id="nav",
     )
     # endregion
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _chart_keyboard(snapshot_id: int, active_period: str) -> InlineKeyboardMarkup:
+    """Переключатель периодов 30д / 90д / 1 год / Всё + закрытие графика."""
+    period_row = [
+        InlineKeyboardButton(
+            text=(
+                f"· {CHART_PERIOD_BUTTONS[p]} ·"
+                if p == active_period
+                else CHART_PERIOD_BUTTONS[p]
+            ),
+            callback_data=f"avito_market_chart:{int(snapshot_id)}:{p}",
+        )
+        for p in CHART_PERIODS
+    ]
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            period_row,
+            [
+                InlineKeyboardButton(
+                    text="✖️ Закрыть график",
+                    callback_data="avito_market_chart_close",
+                )
+            ],
+        ]
+    )
 
 
 def _cancel_keyboard() -> InlineKeyboardMarkup:
@@ -387,12 +446,17 @@ def _seller_line(label: str, summary: PriceSummary) -> str:
     )
 
 
-def _shop_range_line(shop: ShopPriceRange) -> str:
+def _shop_range_line(
+    shop: ShopPriceRange,
+    *,
+    market_median_rub: int | None = None,
+) -> str:
     if shop.count == 1 or shop.min_rub == shop.max_rub:
         prices = _rub(shop.min_rub)
     else:
         prices = f"{_rub(shop.min_rub)}–{_rub(shop.max_rub)}"
-    return f"В магазине ({shop.count} шт): <b>{prices}</b>"
+    suffix = format_shop_vs_market_suffix(shop.min_rub, shop.max_rub, market_median_rub)
+    return f"В магазине ({shop.count} шт): <b>{prices}</b>{suffix}"
 
 
 async def load_shop_price_range(query: IphoneMarketQuery) -> ShopPriceRange | None:
@@ -404,10 +468,14 @@ async def load_shop_price_range(query: IphoneMarketQuery) -> ShopPriceRange | No
         return None
 
 
-async def load_market_daily_points(query: IphoneMarketQuery) -> list[dict]:
+async def load_market_daily_points(
+    query: IphoneMarketQuery,
+    *,
+    days: int | None = MARKET_DAILY_DAYS,
+) -> list[dict]:
     """Дневной ряд медианы/вилки; сбой БД не ломает отчёт."""
     try:
-        return await run_db(list_market_daily, query.model, query.memory_gb)
+        return await run_db(list_market_daily, query.model, query.memory_gb, days=days)
     except Exception:
         logger.exception("Failed to load Avito daily history")
         return []
@@ -600,8 +668,6 @@ def format_market_estimate(
         f"🗺 {html.escape(estimate.region)}",
     ]
     rejected = max(0, estimate.total_count - estimate.used_count)
-    included = [item for item in estimate.listings if item.included is not False]
-    unique_prices = len({item.price_rub for item in included})
     collapsed_dups = sum(
         1 for item in estimate.listings if item.rejection_reason == "duplicate_price"
     )
@@ -615,23 +681,30 @@ def format_market_estimate(
             ]
         )
         if shop_range:
-            lines.append(_shop_range_line(shop_range))
+            lines.append(
+                _shop_range_line(
+                    shop_range,
+                    market_median_rub=estimate.summary.median_rub,
+                )
+            )
         lines.append(f"Медиана: <b>{_rub(estimate.summary.median_rub)}</b>")
-        used_line = f"Учтено: {estimate.used_count} из {estimate.total_count}"
-        if unique_prices and unique_prices != estimate.used_count:
-            used_line += f" (уник. цен {unique_prices})"
-        if collapsed_dups:
-            used_line += f"; схлопнуто дублей {collapsed_dups}"
-        lines.append(used_line)
+        trend_line = format_market_trend_line(daily_points or [])
+        if trend_line:
+            lines.append(trend_line)
+
+        sample_line = f"Выборка: {estimate.used_count} из {estimate.total_count}"
         if rejected:
-            bits = ["другая модель/память", "новые", "мусор"]
-            if estimate.outlier_count:
-                bits.append("выбросы")
-            if collapsed_dups:
-                bits.append("дубли витрины")
-            if band_cut:
-                bits.append("вне рынка")
-            lines.append(f"Отсеяно: {rejected} ({', '.join(bits)})")
+            sample_line += f" · отсеяно {rejected}"
+        details: list[str] = []
+        if collapsed_dups:
+            details.append(f"дублей {collapsed_dups}")
+        if estimate.outlier_count:
+            details.append(f"выбросов {estimate.outlier_count}")
+        if band_cut:
+            details.append(f"вне рынка {band_cut}")
+        if details:
+            sample_line += f" ({', '.join(details)})"
+        lines.append(sample_line)
         if estimate.quote_carried:
             when = ""
             if estimate.quote_as_of:
@@ -652,8 +725,6 @@ def format_market_estimate(
             lines.append(
                 "⚠️ Мало объявлений для уверенной оценки — цифры ориентировочные."
             )
-        if estimate.outlier_count:
-            lines.append(f"Ценовых выбросов среди подходящих: {estimate.outlier_count}")
         if estimate.private_summary or estimate.business_summary:
             lines.append("")
             if estimate.private_summary:
@@ -702,7 +773,10 @@ def format_market_estimate(
         lines.append(f"ℹ️ {html.escape(estimate.limit_hint)}")
 
     text = "\n".join(lines)
-    text += format_market_daily_html(daily_points or [])
+    text += format_market_daily_html(
+        daily_points or [],
+        has_chart_button=estimate.snapshot_id is not None,
+    )
     if include_listings:
         remain = max(8, _TG_ENTITY_BUDGET - _html_entity_count(text) - 4)
         text += _listings_block(estimate, max_entities=remain)
@@ -876,7 +950,8 @@ async def avito_market_open(callback: CallbackQuery, state: FSMContext):
         daily_points=await load_market_daily_points(estimate.query),
     )
     markup = _result_keyboard(
-        history_page=history_page
+        history_page=history_page,
+        snapshot_id=estimate.snapshot_id or snapshot_id,
     )
     try:
         await callback.message.edit_text(
@@ -961,6 +1036,118 @@ async def avito_market_query(message: Message, state: FSMContext):
             daily_points=await load_market_daily_points(query),
         ),
         parse_mode=ParseMode.HTML,
-        reply_markup=_result_keyboard(offer_watchlist=True),
+        reply_markup=_result_keyboard(
+            offer_watchlist=True,
+            snapshot_id=estimate.snapshot_id,
+        ),
         disable_web_page_preview=True,
     )
+
+
+@router.callback_query(F.data.startswith("avito_market_chart:"))
+async def avito_market_chart(callback: CallbackQuery, state: FSMContext):
+    await state.set_state(IphoneMarketPriceState.waiting_for_query)
+    parts = (callback.data or "").split(":")
+    try:
+        snapshot_id = int(parts[1])
+    except (IndexError, ValueError):
+        await callback.answer("Некорректный запрос графика", show_alert=True)
+        return
+    requested_period = normalize_chart_period(parts[2] if len(parts) > 2 else None)
+
+    try:
+        estimate = await get_iphone_market_price_service().get_cached_report(snapshot_id)
+    except MarketTemporarilyUnavailable as exc:
+        await callback.answer(str(exc)[:180], show_alert=True)
+        return
+    except Exception:
+        logger.exception("Failed to open market chart snapshot=%s", snapshot_id)
+        await callback.answer("Не удалось открыть график", show_alert=True)
+        return
+
+    is_photo_msg = bool(callback.message and callback.message.photo)
+    actual_period = requested_period
+    daily_points = await load_market_daily_points(
+        estimate.query,
+        days=CHART_PERIOD_DAYS[actual_period],
+    )
+    series = aggregate_market_points(daily_points, period=actual_period)
+
+    if not series.points and not is_photo_msg and actual_period != CHART_PERIOD_ALL:
+        all_points = await load_market_daily_points(estimate.query, days=None)
+        all_series = aggregate_market_points(all_points, period=CHART_PERIOD_ALL)
+        if all_series.points:
+            actual_period = CHART_PERIOD_ALL
+            series = all_series
+
+    if not series.points:
+        msg = (
+            "За выбранный период нет подтверждённых котировок."
+            if is_photo_msg
+            else "Пока нет накопленных дневных котировок по этой модели."
+        )
+        await callback.answer(msg, show_alert=True)
+        return
+
+    shop_range = await load_shop_price_range(estimate.query)
+    png_bytes = await asyncio.to_thread(
+        render_market_chart_png,
+        estimate.query.display_name,
+        series,
+        region=estimate.region,
+        shop_min_rub=shop_range.min_rub if shop_range else None,
+        shop_max_rub=shop_range.max_rub if shop_range else None,
+    )
+    caption = format_market_chart_caption(
+        estimate.query.display_name,
+        series,
+        region=estimate.region,
+        shop_min_rub=shop_range.min_rub if shop_range else None,
+        shop_max_rub=shop_range.max_rub if shop_range else None,
+        shop_count=shop_range.count if shop_range else 0,
+    )
+    markup = _chart_keyboard(snapshot_id, actual_period)
+    photo = BufferedInputFile(png_bytes, filename=f"avito_{snapshot_id}_{actual_period}.png")
+
+    try:
+        if is_photo_msg:
+            await callback.message.edit_media(
+                InputMediaPhoto(
+                    media=photo,
+                    caption=caption,
+                    parse_mode=ParseMode.HTML,
+                ),
+                reply_markup=markup,
+            )
+        else:
+            await callback.message.answer_photo(
+                photo=photo,
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+                reply_markup=markup,
+            )
+    except TelegramBadRequest as exc:
+        if "MESSAGE_NOT_MODIFIED" not in str(exc).upper():
+            logger.warning(
+                "Avito market chart send/edit failed snapshot=%s period=%s: %s",
+                snapshot_id,
+                actual_period,
+                exc,
+            )
+            await callback.answer("Не удалось отобразить график", show_alert=True)
+            return
+    except Exception:
+        logger.exception("Avito market chart send/edit error snapshot=%s", snapshot_id)
+        await callback.answer("Не удалось отобразить график", show_alert=True)
+        return
+    await callback.answer()
+
+
+@router.callback_query(F.data == "avito_market_chart_close")
+async def avito_market_chart_close(callback: CallbackQuery):
+    if callback.message:
+        try:
+            await callback.message.delete()
+        except Exception:
+            logger.debug("Could not delete market chart message", exc_info=True)
+    await callback.answer()

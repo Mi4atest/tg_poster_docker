@@ -99,12 +99,20 @@ def _filter_used_products_only(products: list[dict]) -> list[dict]:
     ]
 
 
-def _product_card_keyboard(product_id, status, back_data, user_id=None):
+def _product_card_keyboard(
+    product_id,
+    status,
+    back_data,
+    user_id=None,
+    *,
+    avito_snapshot_id: Optional[int] = None,
+):
     return get_product_detail_keyboard(
         product_id,
         status,
         back_data=back_data,
         readonly=is_viewer_user(user_id),
+        avito_snapshot_id=avito_snapshot_id,
     )
 
 
@@ -521,25 +529,68 @@ def format_avito_market_hint_html(snapshot: Optional[dict]) -> str:
     return f"📊 Avito: {prices}{date_bit}\n"
 
 
-async def load_avito_market_hint_for_product(product: dict) -> str:
-    """Справка из сохранённого отчёта Avito; живой запрос не делается."""
-    from app.db.avito_market_queries import get_latest_success_snapshot_for_config
-    from app.db.avito_market_watchlist_queries import used_catalog_config
+async def load_avito_quotes_for_used_products(products: list[dict]) -> list:
+    """Батч-загрузка сводок рынка Avito для списка б/у-товаров (без запроса к Avito)."""
+    from app.bot.utils.used_list_avito import (
+        build_avito_config_quotes,
+        extract_used_configs_from_products,
+    )
+    from app.db.avito_market_queries import get_market_summaries_for_configs
     from app.db.database import run_db
+    from app.services.settings_service import get_settings_service
 
     try:
+        if not get_settings_service().is_avito_market_enabled():
+            return []
+        configs = extract_used_configs_from_products(products)
+        if not configs:
+            return []
+        raw = await run_db(get_market_summaries_for_configs, configs)
+        return build_avito_config_quotes(configs, raw)
+    except Exception:
+        logger.exception("Failed to load Avito quotes for used products list")
+        return []
+
+
+async def load_avito_market_card_context(product: dict) -> tuple[str, Optional[int]]:
+    """Справка и snapshot_id из кэша Avito для карточки б/у-товара; живой запрос не делается."""
+    from app.bot.utils.used_list_avito import format_product_avito_hint_rich
+    from app.db.avito_market_queries import get_market_summaries_for_configs
+    from app.db.avito_market_watchlist_queries import used_catalog_config
+    from app.db.database import run_db
+    from app.services.settings_service import get_settings_service
+
+    try:
+        if not get_settings_service().is_avito_market_enabled():
+            return "", None
         matched = used_catalog_config(
             product.get("name") or "",
             product.get("collection_name"),
         )
         if not matched:
-            return ""
-        model, memory_gb = matched
-        snapshot = await run_db(get_latest_success_snapshot_for_config, model, memory_gb)
-        return format_avito_market_hint_html(snapshot)
+            return "", None
+        raw = await run_db(get_market_summaries_for_configs, [matched])
+        payload = raw.get(matched)
+        if not payload:
+            return "", None
+        snapshot = payload.get("snapshot")
+        daily_points = payload.get("daily_points") or []
+        hint = format_product_avito_hint_rich(
+            snapshot,
+            daily_points=daily_points,
+            product_price_raw=product.get("price"),
+        )
+        snap_id = snapshot.get("id") if isinstance(snapshot, dict) else None
+        return hint, (int(snap_id) if snap_id is not None else None)
     except Exception:
         logger.exception("Failed to load Avito market hint for product card")
-        return ""
+        return "", None
+
+
+async def load_avito_market_hint_for_product(product: dict) -> str:
+    """Справка из сохранённого отчёта Avito; живой запрос не делается."""
+    hint, _ = await load_avito_market_card_context(product)
+    return hint
 
 
 def format_product_card_html(
@@ -567,24 +618,35 @@ def format_product_card_html(
     return text
 
 
-async def build_product_card_html(
+async def build_product_card_with_avito(
     product: dict,
     *,
     price_history: Optional[list] = None,
-) -> str:
-    """Карточка товара с подгрузкой истории цен при необходимости."""
+) -> tuple[str, Optional[int]]:
+    """Карточка товара + snapshot_id отчёта Avito (для кнопок Отчёт/График)."""
     if price_history is None:
         product_id = product.get("id")
         if product_id:
             price_history = await get_product_price_history_api(product_id)
         else:
             price_history = []
-    avito_hint = await load_avito_market_hint_for_product(product)
-    return format_product_card_html(
+    avito_hint, avito_snapshot_id = await load_avito_market_card_context(product)
+    text = format_product_card_html(
         product,
         price_history=price_history,
         avito_hint=avito_hint,
     )
+    return text, avito_snapshot_id
+
+
+async def build_product_card_html(
+    product: dict,
+    *,
+    price_history: Optional[list] = None,
+) -> str:
+    """Карточка товара с подгрузкой истории цен при необходимости."""
+    text, _ = await build_product_card_with_avito(product, price_history=price_history)
+    return text
 
 
 _MAX_TELEGRAM_CHANNEL_LINK_RE = re.compile(
@@ -1064,6 +1126,11 @@ async def iphone_version_models(callback: CallbackQuery, state: FSMContext):
     else:
         text = f"📱 iPhone {version} ({len(version_products)})\n\n"
     text += format_full_products_list(version_products)
+
+    from app.bot.utils.used_list_avito import format_series_avito_block_html
+
+    avito_quotes = await load_avito_quotes_for_used_products(version_products)
+    text += format_series_avito_block_html(avito_quotes)
     
     # Показываем модели версии
     await safe_edit_message(
@@ -1134,12 +1201,23 @@ async def iphone_model_products(callback: CallbackQuery, state: FSMContext):
     display_name = get_model_display_name(model)
     text = f"📱 {display_name} ({len(model_products)})\n\n"
     text += format_full_products_list(model_products)
+
+    from app.bot.utils.used_list_avito import format_model_avito_block_html
+
+    avito_quotes = await load_avito_quotes_for_used_products(model_products)
+    text += format_model_avito_block_html(avito_quotes)
     
     # Показываем товары с пагинацией
     await safe_edit_message(
         callback.message,
         text,
-        reply_markup=get_iphone_model_products_keyboard(model_products, model, version=version, page=page),
+        reply_markup=get_iphone_model_products_keyboard(
+            model_products,
+            model,
+            version=version,
+            page=page,
+            avito_quotes=avito_quotes,
+        ),
         parse_mode="HTML",
         disable_link_preview=True
     )
@@ -1190,14 +1268,18 @@ async def product_detail(callback: CallbackQuery, state: FSMContext):
 
     # Формируем текст с информацией о товаре
     status = product.get("status", "active")
-    text = await build_product_card_html(product)
+    text, avito_snapshot_id = await build_product_card_with_avito(product)
 
     try:
         await safe_edit_message(
             callback.message,
             text,
             reply_markup=_product_card_keyboard(
-                product_id, status, back_data, callback.from_user.id
+                product_id,
+                status,
+                back_data,
+                callback.from_user.id,
+                avito_snapshot_id=avito_snapshot_id,
             ),
             parse_mode="HTML"
         )
@@ -1395,14 +1477,18 @@ async def _return_to_used_product_detail(
         return
 
     status = product.get("status", "active")
-    text = await build_product_card_html(product)
+    text, avito_snapshot_id = await build_product_card_with_avito(product)
 
     await safe_edit_message(
         callback.message,
         text,
         reply_markup=_product_card_keyboard(
-                product_id, status, back_data, callback.from_user.id
-            ),
+            product_id,
+            status,
+            back_data,
+            callback.from_user.id,
+            avito_snapshot_id=avito_snapshot_id,
+        ),
         parse_mode="HTML",
     )
 
@@ -1518,11 +1604,15 @@ async def _after_product_price_updated(
 ) -> None:
     """Карточка товара и обновление списка б/у в канале после смены цены."""
     status = updated_product.get("status", "active")
-    text = await build_product_card_html(updated_product)
+    text, avito_snapshot_id = await build_product_card_with_avito(updated_product)
     await message.answer(
         text,
         reply_markup=_product_card_keyboard(
-            product_id, status, back_data, message.from_user.id if message.from_user else None
+            product_id,
+            status,
+            back_data,
+            message.from_user.id if message.from_user else None,
+            avito_snapshot_id=avito_snapshot_id,
         ),
         parse_mode="HTML",
     )
@@ -2143,12 +2233,16 @@ async def product_confirm_action(callback: CallbackQuery, state: FSMContext):
         updated_product = await get_product_api(product_id)
         if updated_product:
             status = updated_product.get("status", "active")
-            text = await build_product_card_html(updated_product)
+            text, avito_snapshot_id = await build_product_card_with_avito(updated_product)
             await safe_edit_message(
                 callback.message,
                 text,
                 reply_markup=_product_card_keyboard(
-                    product_id, status, back_data, callback.from_user.id
+                    product_id,
+                    status,
+                    back_data,
+                    callback.from_user.id,
+                    avito_snapshot_id=avito_snapshot_id,
                 ),
                 parse_mode="HTML",
             )
@@ -3031,12 +3125,16 @@ async def process_product_unavailable(
     refreshed = await get_product_api(product_id) or updated_product
     if refreshed:
         status = refreshed.get("status", "unavailable")
-        text = await build_product_card_html(refreshed)
+        text, avito_snapshot_id = await build_product_card_with_avito(refreshed)
         await safe_edit_message(
             callback.message,
             text,
             reply_markup=_product_card_keyboard(
-                product_id, status, back_data, callback.from_user.id
+                product_id,
+                status,
+                back_data,
+                callback.from_user.id,
+                avito_snapshot_id=avito_snapshot_id,
             ),
             parse_mode="HTML",
         )

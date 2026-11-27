@@ -239,6 +239,66 @@ def get_latest_success_snapshot_for_config(
         db.close()
 
 
+def get_market_summaries_for_configs(
+    configs: list[tuple[str, int]],
+    *,
+    days: int = MARKET_DAILY_DAYS,
+) -> dict[tuple[str, int], dict[str, Any]]:
+    """Батч-загрузка последнего успешного снимка и дневного ряда для списка (model, memory_gb)."""
+    wanted = {(str(model), int(memory_gb)) for model, memory_gb in configs}
+    if not wanted:
+        return {}
+    models = sorted({model for model, _ in wanted})
+    db = SessionLocal()
+    try:
+        snap_rows = (
+            db.query(AvitoMarketSnapshot)
+            .filter(
+                AvitoMarketSnapshot.model.in_(models),
+                AvitoMarketSnapshot.status == "success",
+                AvitoMarketSnapshot.q25_rub.isnot(None),
+                AvitoMarketSnapshot.q75_rub.isnot(None),
+                AvitoMarketSnapshot.fetched_at.isnot(None),
+            )
+            .order_by(AvitoMarketSnapshot.fetched_at.desc())
+            .all()
+        )
+        snapshots: dict[tuple[str, int], dict[str, Any]] = {}
+        for row in snap_rows:
+            key = (str(row.model), int(row.memory_gb))
+            if key in wanted and key not in snapshots:
+                snapshots[key] = _snapshot_dict(row)
+
+        if not snapshots:
+            return {}
+
+        since = observed_on_msk(_utcnow()) - timedelta(days=max(1, int(days)) - 1)
+        daily_rows = (
+            db.query(AvitoMarketDaily)
+            .filter(
+                AvitoMarketDaily.model.in_(sorted({k[0] for k in snapshots})),
+                AvitoMarketDaily.observed_on >= since,
+            )
+            .order_by(AvitoMarketDaily.observed_on.asc())
+            .all()
+        )
+        daily_by_key: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        for row in daily_rows:
+            key = (str(row.model), int(row.memory_gb))
+            if key in snapshots:
+                daily_by_key.setdefault(key, []).append(_daily_dict(row))
+
+        return {
+            key: {
+                "snapshot": snap,
+                "daily_points": daily_by_key.get(key, []),
+            }
+            for key, snap in snapshots.items()
+        }
+    finally:
+        db.close()
+
+
 def list_recent_market_snapshots(*, limit: Optional[int] = None) -> list[dict[str, Any]]:
     """Сохранённые успешные отчёты (без нового запроса к Avito)."""
     db = SessionLocal()

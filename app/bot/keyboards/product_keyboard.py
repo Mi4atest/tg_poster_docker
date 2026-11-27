@@ -1,5 +1,5 @@
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
-from typing import List, Optional, Dict
+from typing import Any, Dict, List, Optional, Sequence
 from app.utils.color_emoji import replace_color_with_emoji
 from app.bot.utils.button_styles import ikb
 
@@ -205,6 +205,7 @@ def get_product_detail_keyboard(
     back_data: str = "products_list",
     *,
     readonly: bool = False,
+    avito_snapshot_id: Optional[int] = None,
 ) -> InlineKeyboardMarkup:
     """Создает клавиатуру для детальной информации о товаре."""
     buttons = []
@@ -244,6 +245,19 @@ def get_product_detail_keyboard(
             )
         ])
 
+    if avito_snapshot_id is not None:
+        buttons.append([
+            InlineKeyboardButton(
+                text="📊 Отчёт Avito",
+                callback_data=f"avito_market_open:{int(avito_snapshot_id)}:p:{product_id}",
+            ),
+            InlineKeyboardButton(
+                text="📈 График",
+                callback_data=f"avito_market_chart:{int(avito_snapshot_id)}:30d",
+            ),
+        ])
+
+    if not readonly:
         buttons.append([
             InlineKeyboardButton(
                 text="🛒 Авито (ссылка / id)",
@@ -595,7 +609,9 @@ def get_iphone_model_products_keyboard(
     model: str,
     version: Optional[str] = None,
     page: int = 0,
-    per_page: int = 10
+    per_page: int = 10,
+    *,
+    avito_quotes: Optional[Sequence[Any]] = None,
 ) -> InlineKeyboardMarkup:
     """
     Создает клавиатуру для списка товаров конкретной модели iPhone.
@@ -606,6 +622,7 @@ def get_iphone_model_products_keyboard(
         version: Версия iPhone (для кнопки "Назад")
         page: Номер страницы
         per_page: Товаров на странице
+        avito_quotes: Сводки рынка Avito по объёмам памяти модели
         
     Returns:
         InlineKeyboardMarkup с кнопками товаров
@@ -644,6 +661,43 @@ def get_iphone_model_products_keyboard(
     
     if nav_buttons:
         buttons.append(nav_buttons)
+
+    # Быстрый доступ к отчёту и графику Avito по объёмам памяти модели
+    quotes = list(avito_quotes or [])
+    if len(quotes) == 1:
+        q = quotes[0]
+        buttons.append([
+            InlineKeyboardButton(
+                text=f"📊 Отчёт {q.memory_label}",
+                callback_data=f"avito_market_open:{int(q.snapshot_id)}:u",
+            ),
+            InlineKeyboardButton(
+                text=f"📈 График {q.memory_label}",
+                callback_data=f"avito_market_chart:{int(q.snapshot_id)}:30d",
+            ),
+        ])
+    elif 2 <= len(quotes) <= 3:
+        buttons.append([
+            InlineKeyboardButton(
+                text=f"📊 Avito {q.memory_label}",
+                callback_data=f"avito_market_open:{int(q.snapshot_id)}:u",
+            )
+            for q in quotes
+        ])
+    elif len(quotes) > 3:
+        row_buf: List[InlineKeyboardButton] = []
+        for q in quotes:
+            row_buf.append(
+                InlineKeyboardButton(
+                    text=f"📊 Avito {q.memory_label}",
+                    callback_data=f"avito_market_open:{int(q.snapshot_id)}:u",
+                )
+            )
+            if len(row_buf) == 2:
+                buttons.append(row_buf)
+                row_buf = []
+        if row_buf:
+            buttons.append(row_buf)
     
     # Кнопка назад к версии или моделям
     if version:

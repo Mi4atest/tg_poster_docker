@@ -96,6 +96,7 @@ def _result_keyboard(
     history_page: int | str | None = None,
     offer_watchlist: bool = False,
     snapshot_id: int | None = None,
+    back_callback: str | None = None,
 ) -> InlineKeyboardMarkup:
     """Назад на один шаг внутри блока, не сразу в меню Товары."""
     rows: list[list[InlineKeyboardButton]] = []
@@ -108,7 +109,17 @@ def _result_keyboard(
                 )
             ]
         )
-    if history_page is None:
+    if back_callback:
+        back = back_callback
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="⬅️ Назад",
+                    callback_data=back,
+                )
+            ]
+        )
+    elif history_page is None:
         if offer_watchlist:
             rows.append(
                 [
@@ -914,24 +925,44 @@ async def avito_market_history_page(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data.startswith("avito_market_open:"))
 async def avito_market_open(callback: CallbackQuery, state: FSMContext):
-    await state.set_state(IphoneMarketPriceState.waiting_for_query)
     parts = (callback.data or "").split(":")
     history_page: int | str | None = "g"
+    back_callback: str | None = None
+    from_used_catalog = False
     try:
         snapshot_id = int(parts[1])
-        if len(parts) > 2 and parts[2] == "m" and len(parts) > 3:
+        if len(parts) > 2 and parts[2] == "p" and len(parts) > 3:
+            product_id = int(parts[3])
+            back_callback = f"product_{product_id}"
+            from_used_catalog = True
+        elif len(parts) > 2 and parts[2] == "u":
+            data = await state.get_data()
+            raw_back = data.get("products_back")
+            back_callback = (
+                raw_back
+                if isinstance(raw_back, str) and raw_back.strip()
+                else "products_list"
+            )
+            from_used_catalog = True
+        elif len(parts) > 2 and parts[2] == "m" and len(parts) > 3:
             history_page = f"m:{int(parts[3])}"
         elif len(parts) > 2:
             history_page = "g"
     except (IndexError, ValueError):
         await callback.answer("Некорректный отчёт", show_alert=True)
         return
+    if not from_used_catalog:
+        await state.set_state(IphoneMarketPriceState.waiting_for_query)
     # region agent log
     agent_dbg(
         "D",
         "iphone_market_price.py:avito_market_open",
         "open report from history",
-        {"snapshot_id": snapshot_id, "history_page": history_page},
+        {
+            "snapshot_id": snapshot_id,
+            "history_page": history_page,
+            "back_callback": back_callback,
+        },
         run_id="nav",
     )
     # endregion
@@ -952,6 +983,7 @@ async def avito_market_open(callback: CallbackQuery, state: FSMContext):
     markup = _result_keyboard(
         history_page=history_page,
         snapshot_id=estimate.snapshot_id or snapshot_id,
+        back_callback=back_callback,
     )
     try:
         await callback.message.edit_text(
@@ -1046,7 +1078,6 @@ async def avito_market_query(message: Message, state: FSMContext):
 
 @router.callback_query(F.data.startswith("avito_market_chart:"))
 async def avito_market_chart(callback: CallbackQuery, state: FSMContext):
-    await state.set_state(IphoneMarketPriceState.waiting_for_query)
     parts = (callback.data or "").split(":")
     try:
         snapshot_id = int(parts[1])

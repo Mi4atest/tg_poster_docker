@@ -923,14 +923,8 @@ async def update_product_avito_link_api(product_id: int, avito_link_or_id: str):
 # Handlers
 @router.callback_query(F.data == "products_menu")
 async def products_menu(callback: CallbackQuery):
-    """Показать меню товаров."""
+    """Показать меню товаров (viewer — только просмотр, без мутаций)."""
     uid = callback.from_user.id if callback.from_user else None
-    if is_viewer_user(uid):
-        from app.bot.utils.main_menu import show_home
-
-        await show_home(callback.message, callback.bot, edit=True, user_id=uid)
-        await callback.answer()
-        return
     text = "📦 Управление товарами\n\nВыберите действие:"
     await safe_edit_message(
         callback.message,

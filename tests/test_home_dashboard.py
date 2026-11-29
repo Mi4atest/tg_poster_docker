@@ -105,12 +105,20 @@ def test_main_keyboard_notes_buttons():
 def test_main_keyboard_readonly_has_no_notes():
     kb = get_main_keyboard(notes_count=2, readonly=True)
     labels = [b.text for row in kb.inline_keyboard for b in row]
-    assert labels == ["📦 Товары", "🛒 Авито"]
+    assert labels == [
+        "📦 Список б/у товаров",
+        "🆕 Список новых",
+        "🔍 Поиск товара",
+        "📊 Оценка рынка Avito",
+        "🕰 Застой",
+        "📁 Архив товаров",
+        "🛒 Авито",
+    ]
     assert "📌" not in labels
     assert "✅" not in labels
     kb_badge = get_main_keyboard(readonly=True, avito_issues=3)
     labels_b = [b.text for row in kb_badge.inline_keyboard for b in row]
-    assert labels_b == ["📦 Товары", "🛒 Авито (3)"]
+    assert labels_b[-1] == "🛒 Авито (3)"
 
 
 def test_msk_month_bounds_august():

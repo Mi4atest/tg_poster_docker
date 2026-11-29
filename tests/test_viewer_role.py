@@ -19,12 +19,24 @@ def _labels(markup) -> list[str]:
 
 class ViewerKeyboardTest(unittest.TestCase):
     def test_main_keyboard_readonly_only_products(self):
-        kb = get_main_keyboard(readonly=True)
-        self.assertEqual(_callbacks(kb), ["products_menu"])
-        self.assertEqual(_labels(kb), ["📦 Товары"])
+        kb = get_main_keyboard(readonly=True, show_avito_cabinet=False)
+        self.assertEqual(
+            _callbacks(kb),
+            [
+                "products_list",
+                "new_products_menu",
+                "products_search",
+                "avito_market_start",
+                "price_stale_list",
+                "products_archive",
+            ],
+        )
+        kb_cab = get_main_keyboard(readonly=True, show_avito_cabinet=True, avito_issues=2)
+        self.assertEqual(_callbacks(kb_cab)[-1], "avito_cab_home")
+        self.assertEqual(_labels(kb_cab)[-1], "🛒 Авито (2)")
 
     def test_main_keyboard_operator_keeps_create_post(self):
-        kb = get_main_keyboard()
+        kb = get_main_keyboard(show_avito_cabinet=False)
         cbs = _callbacks(kb)
         self.assertIn("create_post", cbs)
         self.assertIn("products_menu", cbs)
@@ -44,9 +56,9 @@ class ViewerKeyboardTest(unittest.TestCase):
         self.assertIn("📁 Архив товаров", labels)
         self.assertIn("📊 Оценка рынка Avito", labels)
         self.assertIn("avito_market_start", cbs)
+        self.assertIn("back_to_main", cbs)
         self.assertNotIn("sync_telegram_links", cbs)
         self.assertNotIn("avito_match_queue", cbs)
-        self.assertNotIn("back_to_main", cbs)
         self.assertNotIn("price_stale_list", cbs)
 
     def test_products_menu_readonly_puts_stale_before_archive(self):
@@ -63,7 +75,7 @@ class ViewerKeyboardTest(unittest.TestCase):
         self.assertGreater(cbs.index("price_stale_list"), cbs.index("avito_market_start"))
         self.assertTrue(all("Авито без ссылки" not in text for text in labels))
         self.assertTrue(all("Обновление постов" not in text for text in labels))
-        self.assertTrue(all("Назад" not in text for text in labels))
+        self.assertIn("⬅️ Назад", labels)
 
     def test_used_product_card_readonly_nav_only(self):
         kb = get_product_detail_keyboard(42, status="active", readonly=True)

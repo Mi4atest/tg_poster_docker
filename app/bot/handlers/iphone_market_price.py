@@ -845,16 +845,10 @@ async def avito_market_start(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data == "avito_market_cancel")
 async def avito_market_cancel(callback: CallbackQuery, state: FSMContext):
-    from app.bot.utils.admin_auth import is_viewer_user
     from app.bot.handlers.product_management import products_menu_markup
-    from app.bot.utils.main_menu import show_home
 
     await state.clear()
     uid = callback.from_user.id if callback.from_user else None
-    if is_viewer_user(uid):
-        await show_home(callback.message, callback.bot, edit=True, user_id=uid)
-        await callback.answer()
-        return
     await callback.message.edit_text(
         "📦 Управление товарами\n\nВыберите действие:",
         reply_markup=await products_menu_markup(user_id=uid),

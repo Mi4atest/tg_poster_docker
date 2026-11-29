@@ -52,8 +52,8 @@ def get_products_menu_keyboard(
                     )
                 ],
             )
-    if not readonly:
-        extra.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="back_to_main")])
+    # И admin, и viewer возвращаются на главный (где кабинет Авито).
+    extra.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="back_to_main")])
     buttons.extend(extra)
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 

@@ -49,6 +49,7 @@ async def build_main_keyboard(
     user_id: int | None = None,
     avito_issues: int = 0,
     show_avito_cabinet: bool = True,
+    show_avito_market: bool = True,
 ):
     """Главное меню с актуальными счётчиками очереди, черновиков и заметок."""
     if readonly:
@@ -56,6 +57,7 @@ async def build_main_keyboard(
             readonly=True,
             avito_issues=avito_issues,
             show_avito_cabinet=show_avito_cabinet,
+            show_avito_market=show_avito_market,
         )
     queue_count = get_queue_count(bot)
     drafts_count = await get_drafts_count()
@@ -103,9 +105,12 @@ async def build_home_screen(bot, user_id: int | None = None) -> tuple[str, objec
     avito_spend = ""
     avito_issues = 0
     show_cabinet = False
+    show_avito_market = True
     try:
         svc = get_settings_service()
-        show_cabinet = bool(svc.is_avito_cabinet_enabled() and svc.is_platform_enabled("avito"))
+        # Кабинет не зависит от тумблера публикации площадки Avito.
+        show_cabinet = bool(svc.is_avito_cabinet_enabled())
+        show_avito_market = bool(svc.is_avito_market_enabled())
         if show_cabinet:
             payload = get_cached_payload()
             avito_line = format_home_avito_line(payload)
@@ -125,6 +130,7 @@ async def build_home_screen(bot, user_id: int | None = None) -> tuple[str, objec
         user_id=user_id,
         avito_issues=avito_issues,
         show_avito_cabinet=show_cabinet,
+        show_avito_market=show_avito_market,
     )
     return text, keyboard
 

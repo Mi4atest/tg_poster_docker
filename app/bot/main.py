@@ -21,6 +21,7 @@ from app.bot.handlers import (
     settings,
     menu_constructor,
     shop_notes,
+    avito_cabinet,
 )
 from app.bot.middlewares.auth import AuthMiddleware
 from app.bot.middlewares.album import AlbumMiddleware
@@ -56,6 +57,7 @@ dp.message.middleware(AlbumMiddleware())
 # чтобы обработчики товаров (с состояниями FSM) обрабатывались раньше общих обработчиков постов
 dp.include_router(start.router)
 dp.include_router(shop_notes.router)
+dp.include_router(avito_cabinet.router)
 dp.include_router(post_creation.router)
 dp.include_router(product_management.router)  # Перемещено выше для приоритета
 dp.include_router(iphone_market_watchlist.router)

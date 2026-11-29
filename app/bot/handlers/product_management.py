@@ -597,6 +597,7 @@ def format_product_card_html(
     product: dict,
     price_history: Optional[list] = None,
     avito_hint: Optional[str] = None,
+    avito_item_stats_line: Optional[str] = None,
 ) -> str:
     """Полная карточка б/у-товара для Telegram."""
     text = f"📦 <b>{product.get('name', 'Без названия')}</b>\n\n"
@@ -604,6 +605,12 @@ def format_product_card_html(
         text += f"💵 Цена: {product['price']}\n"
     if avito_hint:
         text += avito_hint if avito_hint.endswith("\n") else avito_hint + "\n"
+    if avito_item_stats_line:
+        text += (
+            avito_item_stats_line
+            if avito_item_stats_line.endswith("\n")
+            else avito_item_stats_line + "\n"
+        )
     if price_history is not None:
         history_block = format_price_history_expandable_html(price_history)
         if history_block:
@@ -616,6 +623,23 @@ def format_product_card_html(
     text += format_product_status_html(product)
     text += format_product_platform_links_html(product)
     return text
+
+
+async def _load_avito_item_stats_line(product: dict) -> str:
+    """Строка статистики кабинета Авито за 7д (из кэша, без HTTP)."""
+    raw = str(product.get("avito_item_id") or "").strip()
+    if not raw.isdigit():
+        return ""
+    try:
+        from app.db.avito_cabinet_queries import fetch_item_stats
+        from app.db.database import run_db
+        from app.services.avito_cabinet_service import format_item_stats_line
+
+        stats = await run_db(fetch_item_stats, int(raw))
+        return format_item_stats_line(stats)
+    except Exception:
+        logger.debug("Avito item stats line failed", exc_info=True)
+        return ""
 
 
 async def build_product_card_with_avito(
@@ -631,10 +655,12 @@ async def build_product_card_with_avito(
         else:
             price_history = []
     avito_hint, avito_snapshot_id = await load_avito_market_card_context(product)
+    stats_line = await _load_avito_item_stats_line(product)
     text = format_product_card_html(
         product,
         price_history=price_history,
         avito_hint=avito_hint,
+        avito_item_stats_line=stats_line or None,
     )
     return text, avito_snapshot_id
 
@@ -2953,7 +2979,8 @@ async def price_stale_item(callback: CallbackQuery, state: FSMContext):
         return
 
     await state.update_data(products_back="price_stale_list")
-    text = format_stale_detail_text(product, history)
+    stats_line = await _load_avito_item_stats_line(product)
+    text = format_stale_detail_text(product, history, avito_stats_line=stats_line)
     await safe_edit_message(
         callback.message,
         text,

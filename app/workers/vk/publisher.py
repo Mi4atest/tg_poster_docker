@@ -31,6 +31,32 @@ from app.workers.vk.upload_retry import (
 
 logger = logging.getLogger(__name__)
 
+# #region agent log
+_DEBUG_LOG_PATH = "/app/.cursor/debug-de3599.log"
+
+
+def _agent_dbg(hypothesis_id: str, location: str, message: str, data=None) -> None:
+    try:
+        import json as _json
+        import time as _t
+
+        payload = {
+            "sessionId": "de3599",
+            "runId": "pre-fix",
+            "hypothesisId": hypothesis_id,
+            "location": location,
+            "message": message,
+            "data": data or {},
+            "timestamp": int(_t.time() * 1000),
+        }
+        with open(_DEBUG_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(_json.dumps(payload, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+# #endregion
+
 
 def _vk_upload_strict_mode() -> bool:
     try:
@@ -465,23 +491,114 @@ class VKPublisher:
                 attachments_list.append(market_attachment)
             attachments = ",".join(attachments_list)
 
-            # Post to VK wall. Если market-вложение отклонено API — повторяем без него,
-            # чтобы не потерять публикацию в ленте.
+            # Post to VK wall. Если native market-вложение отклонено API:
+            # 1) fallback на ссылку товара (сниппет), 2) иначе пост без товара.
             try:
                 post_result = await asyncio.to_thread(
                     self._wall_post_sync, formatted_text, attachments
                 )
+                # #region agent log
+                _agent_dbg(
+                    "A",
+                    "publisher.py:wall.post",
+                    "wall.post ok with attachments",
+                    {
+                        "post_id": post_id,
+                        "has_market": bool(market_attachment),
+                        "attachment_count": len(attachments_list),
+                    },
+                )
+                # #endregion
             except Exception as e:
                 if market_attachment:
+                    err_s = str(e)
+                    err_code = getattr(e, "code", None)
+                    product_attach_denied = err_code == 15 or (
+                        "product attachments are not available" in err_s.lower()
+                    )
+                    # #region agent log
+                    _agent_dbg(
+                        "A",
+                        "publisher.py:wall.post",
+                        "wall.post failed with market attachment",
+                        {
+                            "post_id": post_id,
+                            "code": err_code,
+                            "error": err_s[:300],
+                            "product_attach_denied": product_attach_denied,
+                            "market_attachment": market_attachment,
+                        },
+                    )
+                    # #endregion
                     logger.error(
-                        f"wall.post failed with market attachment for post {post_id} "
-                        f"({str(e)}); retrying without market attachment"
+                        "wall.post failed with market attachment for post %s "
+                        "(%s); trying fallbacks",
+                        post_id,
+                        err_s,
                     )
-                    attachments = ",".join(media_attachments)
-                    post_result = await asyncio.to_thread(
-                        self._wall_post_sync, formatted_text, attachments
-                    )
-                    market_attachment = None
+                    posted = False
+                    if product_attach_denied:
+                        # VK с ~26.11.2026 отклоняет attachments=market-...;
+                        # ссылка на карточку товара всё ещё принимается.
+                        try:
+                            from app.utils.vk_urls import market_product_url
+
+                            m_id = None
+                            if "_" in str(market_attachment):
+                                m_id = str(market_attachment).rsplit("_", 1)[-1]
+                            if m_id and str(m_id).isdigit():
+                                link = market_product_url(self.group_id, int(m_id))
+                                link_attachments = ",".join(
+                                    list(media_attachments) + [link]
+                                )
+                                post_result = await asyncio.to_thread(
+                                    self._wall_post_sync,
+                                    formatted_text,
+                                    link_attachments,
+                                )
+                                logger.info(
+                                    "wall.post used market URL link fallback for %s: %s",
+                                    post_id,
+                                    link,
+                                )
+                                # #region agent log
+                                _agent_dbg(
+                                    "A",
+                                    "publisher.py:wall.post",
+                                    "wall.post link fallback ok",
+                                    {"post_id": post_id, "link": link},
+                                )
+                                # #endregion
+                                market_attachment = None
+                                posted = True
+                        except Exception as e_link:
+                            logger.error(
+                                "wall.post market URL fallback failed for %s: %s",
+                                post_id,
+                                e_link,
+                            )
+                            # #region agent log
+                            _agent_dbg(
+                                "A",
+                                "publisher.py:wall.post",
+                                "wall.post link fallback failed",
+                                {"post_id": post_id, "error": str(e_link)[:300]},
+                            )
+                            # #endregion
+                    if not posted:
+                        attachments = ",".join(media_attachments)
+                        post_result = await asyncio.to_thread(
+                            self._wall_post_sync, formatted_text, attachments
+                        )
+                        market_attachment = None
+                        # #region agent log
+                        _agent_dbg(
+                            "A",
+                            "publisher.py:wall.post",
+                            "wall.post published without market",
+                            {"post_id": post_id},
+                        )
+                        # #endregion
                 else:
                     raise
 

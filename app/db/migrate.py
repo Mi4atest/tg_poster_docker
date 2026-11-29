@@ -751,6 +751,62 @@ def ensure_shop_notes_table() -> bool:
         return False
 
 
+def ensure_avito_cabinet_tables() -> bool:
+    """Кэш кабинета Авито: сводка + статистика по объявлениям."""
+    created = False
+    try:
+        inspector = inspect(engine)
+        tables = set(inspector.get_table_names())
+        with engine.connect() as conn:
+            if "avito_cabinet_snapshot" not in tables:
+                conn.execute(
+                    text(
+                        """
+                        CREATE TABLE avito_cabinet_snapshot (
+                            id INTEGER PRIMARY KEY DEFAULT 1,
+                            payload JSON NOT NULL DEFAULT '{}',
+                            updated_at TIMESTAMP,
+                            fast_updated_at TIMESTAMP,
+                            slow_updated_at TIMESTAMP
+                        )
+                        """
+                    )
+                )
+                created = True
+                logger.info("Таблица avito_cabinet_snapshot создана")
+            if "avito_item_stats" not in tables:
+                conn.execute(
+                    text(
+                        """
+                        CREATE TABLE avito_item_stats (
+                            avito_item_id BIGINT PRIMARY KEY,
+                            views_7d INTEGER,
+                            favorites_7d INTEGER,
+                            contacts_7d INTEGER,
+                            spending_7d_kop INTEGER,
+                            bid_penny INTEGER,
+                            avito_status VARCHAR(32),
+                            last_price_error VARCHAR(255),
+                            updated_at TIMESTAMP
+                        )
+                        """
+                    )
+                )
+                conn.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS ix_avito_item_stats_updated_at "
+                        "ON avito_item_stats (updated_at)"
+                    )
+                )
+                created = True
+                logger.info("Таблица avito_item_stats создана")
+            conn.commit()
+        return created
+    except Exception as e:
+        logger.error("Ошибка ensure_avito_cabinet_tables: %s", e)
+        return False
+
+
 def ensure_database_schema():
     """Обеспечивает актуальность схемы базы данных."""
     logger.info("Проверка схемы базы данных...")
@@ -774,6 +830,7 @@ def ensure_database_schema():
     ensure_shop_notes_table()
     ensure_product_sales_table()
     ensure_avito_market_daily_table()
+    ensure_avito_cabinet_tables()
 
     init_alembic_version_table()
 

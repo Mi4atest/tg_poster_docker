@@ -42,13 +42,21 @@ async def get_drafts_count() -> int:
 
 
 async def build_main_keyboard(
-    bot, notes_count: int = 0, *, readonly: bool = False, user_id: int | None = None
+    bot,
+    notes_count: int = 0,
+    *,
+    readonly: bool = False,
+    user_id: int | None = None,
+    avito_issues: int = 0,
+    show_avito_cabinet: bool = True,
 ):
     """Главное меню с актуальными счётчиками очереди, черновиков и заметок."""
     if readonly:
-        from app.bot.handlers.product_management import products_menu_markup
-
-        return await products_menu_markup(user_id=user_id)
+        return get_main_keyboard(
+            readonly=True,
+            avito_issues=avito_issues,
+            show_avito_cabinet=show_avito_cabinet,
+        )
     queue_count = get_queue_count(bot)
     drafts_count = await get_drafts_count()
     scheduled_count = get_scheduled_count(bot)
@@ -57,6 +65,8 @@ async def build_main_keyboard(
         drafts_count=drafts_count,
         notes_count=notes_count,
         scheduled_count=scheduled_count,
+        avito_issues=avito_issues,
+        show_avito_cabinet=show_avito_cabinet,
     )
 
 
@@ -65,6 +75,13 @@ async def build_home_screen(bot, user_id: int | None = None) -> tuple[str, objec
     from app.bot.utils.admin_auth import is_viewer_user
     from app.db.database import run_db
     from app.db.monthly_sales_queries import load_current_month_archived
+    from app.services.avito_cabinet_service import (
+        format_home_avito_line,
+        format_month_avito_spend_line,
+        get_cached_payload,
+        issues_badge_count,
+    )
+    from app.services.settings_service import get_settings_service
     from app.services.shop_notes_service import list_active_notes
 
     readonly = is_viewer_user(user_id)
@@ -82,10 +99,32 @@ async def build_home_screen(bot, user_id: int | None = None) -> tuple[str, objec
     except Exception:
         logger.exception("home: failed to load monthly archive")
 
-    sales_html = format_monthly_sales_html(products, month_name)
-    text = format_home_html(notes, sales_html)
+    avito_line = ""
+    avito_spend = ""
+    avito_issues = 0
+    show_cabinet = False
+    try:
+        svc = get_settings_service()
+        show_cabinet = bool(svc.is_avito_cabinet_enabled() and svc.is_platform_enabled("avito"))
+        if show_cabinet:
+            payload = get_cached_payload()
+            avito_line = format_home_avito_line(payload)
+            avito_spend = format_month_avito_spend_line(payload)
+            avito_issues = issues_badge_count(payload)
+    except Exception:
+        logger.exception("home: failed to load Avito cabinet cache")
+
+    sales_html = format_monthly_sales_html(
+        products, month_name, avito_spend_line=avito_spend
+    )
+    text = format_home_html(notes, sales_html, avito_status_line=avito_line)
     keyboard = await build_main_keyboard(
-        bot, notes_count=len(notes), readonly=readonly, user_id=user_id
+        bot,
+        notes_count=len(notes),
+        readonly=readonly,
+        user_id=user_id,
+        avito_issues=avito_issues,
+        show_avito_cabinet=show_cabinet,
     )
     return text, keyboard
 

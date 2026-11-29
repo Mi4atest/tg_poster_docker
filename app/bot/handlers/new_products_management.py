@@ -909,6 +909,18 @@ def _schedule_new_availability_refresh(bot) -> None:
         logger.warning("Could not schedule availability/price refresh: %s", e)
 
 
+async def _maybe_sync_avito_stock(product: Optional[dict], availability_status: str) -> None:
+    """Фоновая синхронизация остатка на Авито (если тумблер включён)."""
+    if not product:
+        return
+    try:
+        from app.services.avito_cabinet_service import sync_new_product_stock
+
+        await sync_new_product_stock(product, availability_status)
+    except Exception as e:
+        logger.warning("Avito stock sync skipped: %s", e)
+
+
 @router.callback_query(F.data.startswith("new_custom_"))
 async def new_custom_branch(callback: CallbackQuery, state: FSMContext):
     """Пользовательская ветка меню «Список новых»."""
@@ -2558,6 +2570,7 @@ async def new_product_toggle_availability(callback: CallbackQuery, state: FSMCon
         await callback.answer("Ошибка обновления наличия", show_alert=True)
         return
 
+    await _maybe_sync_avito_stock(updated, "available")
     sdata = await state.get_data()
     back_data = sdata.get("new_products_back", "new_products_menu")
     await callback.answer("✅ 🟢 В наличии")
@@ -2581,6 +2594,7 @@ async def new_product_off_sale(callback: CallbackQuery, state: FSMContext):
     if not updated:
         await callback.answer("Не удалось записать продажу", show_alert=True)
         return
+    await _maybe_sync_avito_stock(updated, "on_order")
     sdata = await state.get_data()
     back_data = sdata.get("new_products_back", "new_products_menu")
     await callback.answer("✅ Продажа · на заказ")
@@ -2609,6 +2623,7 @@ async def new_product_off_transfer(callback: CallbackQuery, state: FSMContext):
         logger.error("Error updating availability: %s", e)
         await callback.answer("Ошибка обновления наличия", show_alert=True)
         return
+    await _maybe_sync_avito_stock(updated, "on_order")
     sdata = await state.get_data()
     back_data = sdata.get("new_products_back", "new_products_menu")
     await callback.answer("✅ Перемещение · на заказ")

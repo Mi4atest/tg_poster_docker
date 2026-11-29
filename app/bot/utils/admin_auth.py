@@ -25,6 +25,12 @@ _VIEWER_ALLOWED_CALLBACKS = frozenset({
     "avito_market_cancel",
     "avito_market_history",
     "avito_market_wl",
+    "avito_cab_home",
+    "avito_cab_reconcile",
+    "avito_cab_events",
+    "avito_cab_reviews",
+    "avito_cab_spend",
+    "avito_cab_refresh",
     "price_stale_list",
     "price_stale_sort_price",
     "price_stale_sort_sale",
@@ -44,6 +50,7 @@ _VIEWER_ALLOWED_PREFIXES = (
     "new_ipad_",
     "new_custom_",
     "avito_market_",
+    "avito_cab_",
     "price_stale_",
 )
 VIEWER_ALLOWED_FSM_STATES = frozenset({

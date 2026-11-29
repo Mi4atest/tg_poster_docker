@@ -41,6 +41,31 @@ from app.workers.vk.upload_retry import (
 
 logger = logging.getLogger(__name__)
 
+# #region agent log
+_DEBUG_LOG_PATH = "/app/.cursor/debug-de3599.log"
+
+
+def _agent_dbg(hypothesis_id: str, location: str, message: str, data: Optional[Dict] = None) -> None:
+    try:
+        import time as _t
+
+        payload = {
+            "sessionId": "de3599",
+            "runId": "pre-fix",
+            "hypothesisId": hypothesis_id,
+            "location": location,
+            "message": message,
+            "data": data or {},
+            "timestamp": int(_t.time() * 1000),
+        }
+        with open(_DEBUG_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+# #endregion
+
 
 def _vk_upload_strict_mode() -> bool:
     try:
@@ -283,6 +308,9 @@ class VKProductPublisher:
         """
         Найти ID категории по названию.
 
+        Важно: VK требует листовую категорию (без children). Родитель вроде
+        «Смартфоны и гаджеты» API принимает, но в UI поле «Категория» остаётся пустым.
+
         Args:
             category_name: Название категории (например, "Смартфоны")
 
@@ -317,7 +345,7 @@ class VKProductPublisher:
             return None
 
         # Парсим дерево категорий
-        category_lower = category_name.lower()
+        category_lower = category_name.lower().strip()
 
         # Маппинг русских названий на английские для поиска в API
         name_mapping = {
@@ -331,37 +359,132 @@ class VKProductPublisher:
 
         search_terms = name_mapping.get(category_lower, [category_lower])
 
-        def search_in_categories(cats, terms):
-            """Рекурсивный поиск категории в дереве."""
-            if not isinstance(cats, (list, dict)):
-                return None
+        flat: List[Dict[str, Any]] = []
 
+        def walk(cats, path: str = "") -> None:
             if isinstance(cats, list):
                 for cat in cats:
-                    result = search_in_categories(cat, terms)
-                    if result:
-                        return result
-            elif isinstance(cats, dict):
-                # Проверяем название категории
-                cat_name = cats.get('name', '').lower()
-                if any(term in cat_name for term in terms):
-                    cat_id = cats.get('id')
-                    logger.info(f"Found category '{cats.get('name')}' with ID: {cat_id}")
-                    return cat_id
+                    walk(cat, path)
+                return
+            if not isinstance(cats, dict):
+                return
+            name = cats.get("name") or ""
+            cat_id = cats.get("id")
+            children = cats.get("children") or cats.get("categories")
+            has_children = bool(children)
+            full_path = f"{path} > {name}" if path else name
+            if cat_id is not None and name:
+                flat.append(
+                    {
+                        "id": cat_id,
+                        "name": name,
+                        "name_l": name.lower(),
+                        "has_children": has_children,
+                        "path": full_path,
+                    }
+                )
+            if children:
+                walk(children, full_path)
 
-                # Ищем в дочерних категориях
-                if 'children' in cats:
-                    result = search_in_categories(cats['children'], terms)
-                    if result:
-                        return result
+        walk(items)
 
-            return None
+        def _pick(rows: List[Dict[str, Any]]) -> Optional[int]:
+            if not rows:
+                return None
+            # Точное имя важнее; среди равных — более короткое («Смартфоны» vs длинные)
+            rows = sorted(
+                rows,
+                key=lambda r: (
+                    0 if r["name_l"] == category_lower else 1,
+                    len(r["name_l"]),
+                    r["path"],
+                ),
+            )
+            chosen = rows[0]
+            logger.info(
+                "Found category '%s' with ID: %s (leaf=%s path=%s)",
+                chosen["name"],
+                chosen["id"],
+                not chosen["has_children"],
+                chosen["path"],
+            )
+            return int(chosen["id"])
 
-        category_id = search_in_categories(items, search_terms)
+        # 1) Точное совпадение листовой категории с нашим именем («смартфоны»)
+        exact_leaves = [
+            r for r in flat if r["name_l"] == category_lower and not r["has_children"]
+        ]
+        category_id = _pick(exact_leaves)
         if category_id:
+            # #region agent log
+            _agent_dbg(
+                "B",
+                "product_publisher.py:find_category_id",
+                "category resolved exact leaf",
+                {"wanted": category_name, "category_id": category_id},
+            )
+            # #endregion
+            return category_id
+
+        # 2) Листовые категории, в названии которых есть search term
+        leaf_hits = [
+            r
+            for r in flat
+            if (not r["has_children"])
+            and any(term in r["name_l"] for term in search_terms)
+        ]
+        # Отсекаем ложные «телефон» в аксессуарах, если есть чистое «Смартфоны»
+        preferred = [r for r in leaf_hits if r["name_l"] == category_lower]
+        category_id = _pick(preferred or leaf_hits)
+        if category_id:
+            # #region agent log
+            _agent_dbg(
+                "B",
+                "product_publisher.py:find_category_id",
+                "category resolved leaf term",
+                {
+                    "wanted": category_name,
+                    "category_id": category_id,
+                    "leaf_hits": [
+                        {"id": r["id"], "name": r["name"]} for r in leaf_hits[:8]
+                    ],
+                },
+            )
+            # #endregion
+            return category_id
+
+        # 3) Fallback: родитель (UI может оставить поле пустым)
+        parent_hits = [
+            r
+            for r in flat
+            if r["has_children"] and any(term in r["name_l"] for term in search_terms)
+        ]
+        category_id = _pick(parent_hits)
+        if category_id:
+            logger.warning(
+                "Only non-leaf category found for '%s' (id=%s); VK UI may show empty category",
+                category_name,
+                category_id,
+            )
+            # #region agent log
+            _agent_dbg(
+                "B",
+                "product_publisher.py:find_category_id",
+                "category resolved parent fallback",
+                {"wanted": category_name, "category_id": category_id},
+            )
+            # #endregion
             return category_id
 
         logger.warning(f"Category '{category_name}' not found in API response")
+        # #region agent log
+        _agent_dbg(
+            "B",
+            "product_publisher.py:find_category_id",
+            "category not found",
+            {"wanted": category_name, "flat_count": len(flat)},
+        )
+        # #endregion
         return None
 
     async def get_market_albums(self) -> Optional[List[Dict]]:
@@ -724,28 +847,156 @@ class VKProductPublisher:
             result = self.vk.market.add(**params)
             logger.info(f"Product published to VK Market: {result}")
 
-            # Добавляем товар в подборку после публикации (если указана)
+            # Добавляем товар в подборку после публикации (если указана).
+            # При ошибке 1406 (лимит подборки / main album) освобождаем слот и повторяем.
+            # Успех пишем в result['_collection_added'] — иначе в БД не сохраняем collection_id.
+            if isinstance(result, dict):
+                result["_collection_added"] = False
             if collection_id and result:
-                try:
-                    vk_product_id = result.get('market_item_id') or result.get('item_id')
-                    if vk_product_id:
-                        await self._wait_for_api_interval()
-                        # Используем market.addToAlbum для добавления товара в подборку
-                        # album_ids должен быть строкой с ID альбома
-                        self.vk.market.addToAlbum(
-                            owner_id=self.owner_id,
-                            item_id=vk_product_id,
-                            album_ids=str(collection_id)
-                        )
-                        logger.info(f"Product {vk_product_id} added to collection {collection_id}")
-                except Exception as e:
-                    logger.error(f"Error adding product to collection: {str(e)}")
-                    # Не прерываем выполнение, товар уже опубликован
+                vk_product_id = result.get('market_item_id') or result.get('item_id')
+                if vk_product_id:
+                    added = await self._add_product_to_collection(
+                        int(vk_product_id), int(collection_id)
+                    )
+                    if isinstance(result, dict):
+                        result["_collection_added"] = bool(added)
 
             return result
         except Exception as e:
             logger.error(f"Error publishing product to VK Market: {str(e)}")
             return None
+
+    async def _free_album_slot(self, collection_id: int) -> bool:
+        """Удалить самый старый товар из подборки, чтобы освободить место (лимит main=25)."""
+        try:
+            await self._wait_for_api_interval()
+            album = self.vk.market.get(
+                owner_id=self.owner_id,
+                album_id=int(collection_id),
+                count=200,
+            )
+            items = list(album.get("items") or [])
+            if not items:
+                logger.warning(
+                    "Cannot free album %s slot: album empty/unreadable count=%s",
+                    collection_id,
+                    album.get("count"),
+                )
+                return False
+            # VK обычно отдаёт новые первыми — берём хвост как самый старый.
+            # Сначала пытаемся выкинуть недоступные (availability != 0).
+            victim = None
+            for it in reversed(items):
+                if it.get("availability", 0) != 0:
+                    victim = it
+                    break
+            if victim is None:
+                victim = items[-1]
+            victim_id = victim.get("id")
+            if not victim_id:
+                return False
+            await self._wait_for_api_interval()
+            self.vk.market.removeFromAlbum(
+                owner_id=self.owner_id,
+                item_id=int(victim_id),
+                album_ids=str(collection_id),
+            )
+            logger.warning(
+                "Freed album %s slot by removing item %s (%s)",
+                collection_id,
+                victim_id,
+                (victim.get("title") or "")[:60],
+            )
+            # #region agent log
+            _agent_dbg(
+                "C",
+                "product_publisher.py:_free_album_slot",
+                "freed album slot",
+                {
+                    "collection_id": collection_id,
+                    "removed_item_id": victim_id,
+                    "availability": victim.get("availability"),
+                    "album_count": album.get("count"),
+                },
+            )
+            # #endregion
+            return True
+        except Exception as e:
+            logger.error(f"Error freeing album {collection_id} slot: {e}")
+            return False
+
+    async def _add_product_to_collection(
+        self, vk_product_id: int, collection_id: int
+    ) -> bool:
+        """Добавить товар в подборку; при 1406 освободить слот и повторить."""
+        last_err: Optional[BaseException] = None
+        for attempt in range(1, 7):
+            try:
+                await self._wait_for_api_interval()
+                self.vk.market.addToAlbum(
+                    owner_id=self.owner_id,
+                    item_id=vk_product_id,
+                    album_ids=str(collection_id),
+                )
+                logger.info(
+                    "Product %s added to collection %s (attempt %s)",
+                    vk_product_id,
+                    collection_id,
+                    attempt,
+                )
+                # #region agent log
+                _agent_dbg(
+                    "C",
+                    "product_publisher.py:_add_product_to_collection",
+                    "addToAlbum ok",
+                    {
+                        "vk_product_id": vk_product_id,
+                        "collection_id": collection_id,
+                        "attempt": attempt,
+                    },
+                )
+                # #endregion
+                return True
+            except Exception as e:
+                last_err = e
+                code = getattr(e, "code", None)
+                # #region agent log
+                _agent_dbg(
+                    "C",
+                    "product_publisher.py:_add_product_to_collection",
+                    "addToAlbum fail",
+                    {
+                        "vk_product_id": vk_product_id,
+                        "collection_id": collection_id,
+                        "attempt": attempt,
+                        "code": code,
+                        "error": str(e)[:240],
+                    },
+                )
+                # #endregion
+                if code != 1406:
+                    logger.error(
+                        "Error adding product %s to collection %s: %s",
+                        vk_product_id,
+                        collection_id,
+                        e,
+                    )
+                    return False
+                logger.warning(
+                    "Album %s full (1406) for item %s; freeing slot (attempt %s/6)",
+                    collection_id,
+                    vk_product_id,
+                    attempt,
+                )
+                if not await self._free_album_slot(collection_id):
+                    break
+        logger.error(
+            "Failed to add product %s to collection %s after retries: %s",
+            vk_product_id,
+            collection_id,
+            last_err,
+        )
+        return False
 
     async def update_product_price(self, vk_product_id: int, price: int):
         """
@@ -866,6 +1117,20 @@ class VKProductPublisher:
             else:
                 category_name = "Смартфоны"
 
+            # #region agent log
+            _agent_dbg(
+                "B",
+                "product_publisher.py:publish_product_to_vk",
+                "category decision",
+                {
+                    "parsed_category": product_data.get("category"),
+                    "category_name": category_name,
+                    "category_id": category_id,
+                    "auto_category": VK_MARKET_AUTO_CATEGORY,
+                },
+            )
+            # #endregion
+
             # Определяем подборку
             collection_id = None
             collection_name = None
@@ -876,6 +1141,20 @@ class VKProductPublisher:
                     logger.warning(
                         f"Collection '{collection_name}' not found, will create without collection"
                     )
+
+            # #region agent log
+            _agent_dbg(
+                "C",
+                "product_publisher.py:publish_product_to_vk",
+                "collection decision",
+                {
+                    "parsed_collection": product_data.get("collection"),
+                    "collection_name": collection_name,
+                    "collection_id": collection_id,
+                    "auto_collection": VK_MARKET_AUTO_COLLECTION,
+                },
+            )
+            # #endregion
 
             # Загружаем фотографии (первые 5)
             photo_data_list: List[Dict] = []
@@ -950,6 +1229,9 @@ class VKProductPublisher:
             from app.utils.vk_urls import market_product_url
 
             vk_product_link = market_product_url(self.group_id, int(vk_product_id))
+            collection_added = bool(result.get("_collection_added"))
+            db_collection_id = collection_id if collection_added else None
+            db_collection_name = collection_name if collection_added else None
 
             db = SessionLocal()
             try:
@@ -964,8 +1246,8 @@ class VKProductPublisher:
                     telegram_link=telegram_link,
                     category_id=category_id,
                     category_name=category_name,
-                    collection_id=collection_id,
-                    collection_name=collection_name,
+                    collection_id=db_collection_id,
+                    collection_name=db_collection_name,
                     status="active",
                 )
                 logger.info(

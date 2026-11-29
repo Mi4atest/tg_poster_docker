@@ -323,7 +323,13 @@ def _build_integration_platform_text(platform: str) -> str:
             f"Доставка: {integrations.get('avito_delivery_mode', 'pickup_only')}\n"
             f"Цена Avito −3000 (новые iPhone): "
             f"{'вкл' if integrations.get('avito_new_iphone_price_minus_3000', False) else 'выкл'}\n"
-            "При вкл: при обновлении цены на Avito для «iPhone новые» уходит "
+            f"Кабинет Авито (пульс): "
+            f"{'вкл' if integrations.get('avito_cabinet_enabled', True) else 'выкл'}\n"
+            f"Остатки новых → Авито: "
+            f"{'вкл' if integrations.get('avito_new_stock_sync_enabled', False) else 'выкл'}\n"
+            f"Порог алерта баланса: {integrations.get('avito_low_balance_rub', 1000)} ₽ "
+            f"/ {integrations.get('avito_low_balance_days', 3)} дн.\n"
+            "При вкл −3000: при обновлении цены на Avito для «iPhone новые» уходит "
             "магазинная цена минус 3000 ₽; в боте и на остальных площадках — без скидки."
         )
     if platform != "instagram":
@@ -563,7 +569,10 @@ def _mask_proxy_host(proxy: str) -> str:
     if "@" in value:
         host = value.rsplit("@", 1)[-1]
         return f"задан ({host})"
-    return "задан"
+    # login:password без host — mobile SPFA сразу откажется
+    if value.count(":") == 1 and not value.split(":", 1)[1].isdigit():
+        return "задан (только login:pass — нет @host:port)"
+    return "задан (формат без @host:port)"
 
 
 async def _build_avito_market_settings_text() -> str:
@@ -606,6 +615,20 @@ def _invalidate_avito_market_cookie_cache() -> None:
         from app.integrations.avito.spfa_client import SpfaClient
 
         SpfaClient("").invalidate_cookie_cache()
+    except Exception:
+        pass
+    try:
+        from app.services.iphone_market_price_service import (
+            get_iphone_market_price_service,
+        )
+
+        get_iphone_market_price_service().clear_live_cooldowns(
+            reason="settings_secret_changed"
+        )
+    except Exception:
+        pass
+    try:
+        get_settings_service().set_avito_market_watchlist_pause_until(None)
     except Exception:
         pass
 
@@ -961,6 +984,20 @@ async def save_integration_value(message: Message, state: FSMContext):
         if not raw and field != "mobileproxy_api_token":
             await message.answer("Пустое значение не сохраняю. Введите секрет или нажмите «Отмена».")
             return
+        if field == "avito_market_proxy" and raw:
+            try:
+                from app.integrations.avito.spfa_client import normalize_market_proxy
+
+                raw = normalize_market_proxy(raw)
+            except Exception as exc:
+                await message.answer(
+                    f"❌ Прокси не сохранён: {exc}\n\n"
+                    "Нужна полная строка из кабинета:\n"
+                    "`login:password@host:port`\n"
+                    "Сейчас часто копируют только login:password — без host live не идёт, "
+                    "SPFA и трафик прокси не списываются."
+                )
+                return
         service = get_settings_service()
         service.set_secret(field, raw)
         # Одно поле «Токен VK» должно покрывать и стену, и market.edit.
@@ -1023,6 +1060,15 @@ async def save_integration_value(message: Message, state: FSMContext):
             except ValueError:
                 await message.answer("❌ Укажите целое число или пусто для сброса.")
                 return
+    elif field == "avito_low_balance_rub":
+        try:
+            value = float(raw.replace(",", ".").replace(" ", ""))
+            if value < 0:
+                raise ValueError("negative")
+            get_settings_service().update({"integrations": {field: value}})
+        except ValueError:
+            await message.answer("❌ Укажите число (порог баланса в рублях).")
+            return
     else:
         get_settings_service().update({"integrations": {field: raw}})
     await state.clear()
@@ -1178,6 +1224,30 @@ async def avito_toggle_new_iphone_minus_3000(callback: CallbackQuery):
         reply_markup=get_integration_platform_keyboard("avito"),
     )
     await callback.answer("Цена Avito −3000: " + ("выкл" if cur else "вкл"))
+
+
+@router.callback_query(F.data == "settings_avito_toggle_cabinet")
+async def avito_toggle_cabinet(callback: CallbackQuery):
+    svc = get_settings_service()
+    cur = bool(svc.get_all().get("integrations", {}).get("avito_cabinet_enabled", True))
+    svc.update({"integrations": {"avito_cabinet_enabled": not cur}})
+    await callback.message.edit_text(
+        _build_integration_platform_text("avito"),
+        reply_markup=get_integration_platform_keyboard("avito"),
+    )
+    await callback.answer("Кабинет Авито: " + ("выкл" if cur else "вкл"))
+
+
+@router.callback_query(F.data == "settings_avito_toggle_stock_sync")
+async def avito_toggle_stock_sync(callback: CallbackQuery):
+    svc = get_settings_service()
+    cur = bool(svc.get_all().get("integrations", {}).get("avito_new_stock_sync_enabled", False))
+    svc.update({"integrations": {"avito_new_stock_sync_enabled": not cur}})
+    await callback.message.edit_text(
+        _build_integration_platform_text("avito"),
+        reply_markup=get_integration_platform_keyboard("avito"),
+    )
+    await callback.answer("Остатки новых → Авито: " + ("выкл" if cur else "вкл"))
 
 
 # ===================== Каналы публикации =====================

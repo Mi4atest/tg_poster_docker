@@ -8,6 +8,7 @@ from app.scheduler.queue_manager import QueueManager
 from app.scheduler.platform_worker import PlatformWorker
 from app.scheduler.publish_stagger import PublishStagger
 from app.scheduler.avito_archive_worker import AvitoArchiveWorker
+from app.scheduler.avito_cabinet_worker import AvitoCabinetWorker, get_avito_cabinet_worker
 from app.scheduler.market_watchlist_worker import MarketWatchlistWorker
 from app.scheduler.vk_market_worker import VkMarketOpsWorker
 from app.scheduler.vk_token_refresh_worker import VkTokenRefreshWorker
@@ -33,6 +34,7 @@ class PublicationOrchestrator:
         self.worker_tasks: Dict[str, asyncio.Task] = {}
         self.maintenance_tasks: Dict[str, asyncio.Task] = {}
         self.avito_archive_worker = AvitoArchiveWorker(self.queue_manager, orchestrator=self)
+        self.avito_cabinet_worker = get_avito_cabinet_worker()
         self.market_watchlist_worker = MarketWatchlistWorker()
         self.vk_market_ops_worker = VkMarketOpsWorker()
         self.vk_token_refresh_worker = VkTokenRefreshWorker()
@@ -102,6 +104,11 @@ class PublicationOrchestrator:
             self.maintenance_tasks["avito_market_watchlist"] = task
             logger.info("Started Avito market watchlist worker")
 
+        if "avito_cabinet" not in self.maintenance_tasks:
+            task = asyncio.create_task(self.avito_cabinet_worker.run())
+            self.maintenance_tasks["avito_cabinet"] = task
+            logger.info("Started Avito cabinet pulse worker")
+
         if "vk_market_ops" not in self.maintenance_tasks:
             task = asyncio.create_task(self.vk_market_ops_worker.run())
             self.maintenance_tasks["vk_market_ops"] = task
@@ -130,6 +137,7 @@ class PublicationOrchestrator:
         logger.info("Stopping publication orchestrator...")
         self.is_running = False
         self.avito_archive_worker.stop()
+        self.avito_cabinet_worker.stop()
         self.market_watchlist_worker.stop()
         self.vk_market_ops_worker.stop()
         self.vk_token_refresh_worker.stop()

@@ -7,7 +7,12 @@ from pathlib import Path
 import pytest
 
 from app.integrations.avito.market_search import build_market_web_url
-from app.integrations.avito.spfa_client import SpfaClient, SpfaCookies, validate_proxy_for_mobile
+from app.integrations.avito.spfa_client import (
+    SpfaClient,
+    SpfaCookies,
+    normalize_market_proxy,
+    validate_proxy_for_mobile,
+)
 from app.utils.iphone_market_query import parse_iphone_market_query
 
 
@@ -16,7 +21,17 @@ def test_validate_proxy_for_mobile_requires_auth():
         validate_proxy_for_mobile("")
     with pytest.raises(Exception):
         validate_proxy_for_mobile("1.2.3.4:8000")
+    with pytest.raises(Exception):
+        validate_proxy_for_mobile("user-session-abc-sessTime-15:secretpass")
     assert validate_proxy_for_mobile("user:pass@1.2.3.4:8000").startswith("user:")
+    assert (
+        normalize_market_proxy("http://user:pass@host.example:2333")
+        == "user:pass@host.example:2333"
+    )
+    assert (
+        normalize_market_proxy("host.example:2333:user:pass")
+        == "user:pass@host.example:2333"
+    )
 
 
 def test_spfa_cookie_cache_roundtrip(tmp_path: Path):

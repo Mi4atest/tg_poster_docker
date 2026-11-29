@@ -16,6 +16,8 @@ def get_main_keyboard(
     scheduled_count: int = 0,
     *,
     readonly: bool = False,
+    avito_issues: int = 0,
+    show_avito_cabinet: bool = True,
 ) -> InlineKeyboardMarkup:
     """Create the main keyboard for the bot.
     
@@ -24,12 +26,20 @@ def get_main_keyboard(
         drafts_count: Количество черновиков; кнопка показывается только при count > 0
         notes_count: Активные напоминалки; ✅ только если есть хотя бы одна
         scheduled_count: Запланированные; кнопка только при count > 0
-        readonly: Директор / витрина — только «Товары»
+        readonly: Директор / витрина — только «Товары» (+ кабинет Авито)
+        avito_issues: Бейдж замечаний на кнопке «Авито»
+        show_avito_cabinet: Показывать кнопку кабинета Авито
     """
+    avito_btn = None
+    if show_avito_cabinet:
+        avito_label = f"🛒 Авито ({avito_issues})" if avito_issues > 0 else "🛒 Авито"
+        avito_btn = ikb(avito_label, "avito_cab_home")
+
     if readonly:
-        return InlineKeyboardMarkup(
-            inline_keyboard=[[ikb("📦 Товары", "products_menu")]],
-        )
+        rows = [[ikb("📦 Товары", "products_menu")]]
+        if avito_btn is not None:
+            rows.append([avito_btn])
+        return InlineKeyboardMarkup(inline_keyboard=rows)
     note_row = [ikb("📌", "note_add")]
     if notes_count > 0:
         note_row.append(ikb("✅", "note_done"))
@@ -53,6 +63,8 @@ def get_main_keyboard(
         [ikb("⚙️ Настройки", "open_settings")],
         [ikb("📦 Товары", "products_menu")],
     ])
+    if avito_btn is not None:
+        buttons.append([avito_btn])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 

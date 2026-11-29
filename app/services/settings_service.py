@@ -178,6 +178,12 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         "avito_market_proxy_change_url": "",
         "avito_market_watchlist_enabled": True,
         "avito_market_watchlist_pause_until": "",
+        # Кабинет Авито: порог алерта CPA-баланса и синхронизация остатков новых.
+        "avito_low_balance_rub": 1000,
+        "avito_low_balance_days": 3,
+        "avito_low_balance_alert_at": "",
+        "avito_new_stock_sync_enabled": False,
+        "avito_cabinet_enabled": True,
     },
 }
 
@@ -764,6 +770,39 @@ class SettingsService:
     def set_avito_market_watchlist_pause_until(self, until: Optional[datetime]) -> None:
         value = until.isoformat(timespec="seconds") if until else ""
         self.update({"integrations": {"avito_market_watchlist_pause_until": value}})
+
+    def is_avito_cabinet_enabled(self) -> bool:
+        return bool(self.get_all().get("integrations", {}).get("avito_cabinet_enabled", True))
+
+    def get_avito_low_balance_rub(self) -> float:
+        raw = self.get_all().get("integrations", {}).get("avito_low_balance_rub", 1000)
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            return 1000.0
+
+    def get_avito_low_balance_days(self) -> float:
+        raw = self.get_all().get("integrations", {}).get("avito_low_balance_days", 3)
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            return 3.0
+
+    def is_avito_new_stock_sync_enabled(self) -> bool:
+        return bool(
+            self.get_all().get("integrations", {}).get("avito_new_stock_sync_enabled", False)
+        )
+
+    def get_avito_low_balance_alert_at(self) -> str:
+        return str(
+            self.get_all().get("integrations", {}).get("avito_low_balance_alert_at") or ""
+        ).strip()
+
+    def set_avito_low_balance_alert_at(self, iso: str) -> None:
+        self.update({"integrations": {"avito_low_balance_alert_at": iso or ""}})
+
+    def clear_avito_low_balance_alert_at(self) -> None:
+        self.set_avito_low_balance_alert_at("")
 
     def can_enqueue_avito_without_linked_item(
         self,

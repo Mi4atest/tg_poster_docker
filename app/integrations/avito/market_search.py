@@ -892,6 +892,38 @@ async def fetch_market_listings(
     settings = get_settings_service()
     spfa_key = settings.get_spfa_api_key()
     market_proxy = settings.get_avito_market_proxy()
+    # #region agent log
+    try:
+        from app.integrations.avito.debug_agent_log import agent_dbg
+        from app.integrations.avito.spfa_client import (
+            normalize_market_proxy,
+            proxy_fingerprint,
+        )
+
+        agent_dbg(
+            "A",
+            "market_search.py:proxy_raw",
+            "raw proxy fingerprint before normalize",
+            {"proxy": proxy_fingerprint(market_proxy)},
+            run_id="post-fix",
+        )
+        try:
+            market_proxy = normalize_market_proxy(market_proxy) if market_proxy else ""
+        except Exception as exc:
+            agent_dbg(
+                "A",
+                "market_search.py:proxy_normalize_fail",
+                "proxy normalize failed",
+                {
+                    "error": str(exc)[:200],
+                    "proxy": proxy_fingerprint(settings.get_avito_market_proxy()),
+                },
+                run_id="post-fix",
+            )
+            # оставляем raw — purchase_cookies всё равно вернёт понятную ошибку
+    except Exception:
+        pass
+    # #endregion
     use_spfa = settings.is_avito_market_spfa_enabled() and bool(spfa_key)
     has_proxy = bool((market_proxy or "").strip())
     spfa = SpfaClient(spfa_key, proxy=market_proxy) if use_spfa else None
@@ -905,10 +937,11 @@ async def fetch_market_listings(
         from urllib.parse import parse_qs, urlparse
 
         from app.integrations.avito.debug_agent_log import agent_dbg
+        from app.integrations.avito.spfa_client import proxy_fingerprint
 
         qs = parse_qs(urlparse(search_url).query)
         agent_dbg(
-            "C",
+            "E",
             "market_search.py:fetch_market_listings",
             "live search start",
             {
@@ -918,10 +951,11 @@ async def fetch_market_listings(
                 "use_spfa": bool(use_spfa),
                 "prefer_mobile": prefer_mobile,
                 "has_proxy": has_proxy,
+                "proxy": proxy_fingerprint(market_proxy),
                 "host": urlparse(search_url).hostname,
                 "path": (urlparse(search_url).path or "")[:60],
             },
-            run_id="probe",
+            run_id="pre",
         )
     except Exception:
         pass

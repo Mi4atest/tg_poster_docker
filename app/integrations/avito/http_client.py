@@ -195,15 +195,18 @@ async def post_item_archive(access_token: str, user_id: int, item_id: int) -> Di
     return {}
 
 
-async def put_stock_management_stocks_zero(access_token: str, item_id: int) -> Dict[str, Any]:
+async def put_stock_management_stocks(
+    access_token: str, item_id: int, quantity: int
+) -> Dict[str, Any]:
     """
-    API «Управление остатками» (stock-management): выставить остаток 0.
+    API «Управление остатками» (stock-management): выставить остаток.
 
     Спецификация: ``PUT https://api.avito.ru/stock-management/1/stocks`` с телом
-    ``{"stocks": [{"item_id": int, "quantity": 0}]}`` — для объявлений с остатками
+    ``{"stocks": [{"item_id": int, "quantity": int}]}`` — для объявлений с остатками
     (`developers.avito.ru` / каталог *Управление остатками*).
     """
-    body = {"stocks": [{"item_id": int(item_id), "quantity": 0}]}
+    qty = max(0, int(quantity))
+    body = {"stocks": [{"item_id": int(item_id), "quantity": qty}]}
     data = await _request_json(
         "PUT",
         "/stock-management/1/stocks",
@@ -214,8 +217,148 @@ async def put_stock_management_stocks_zero(access_token: str, item_id: int) -> D
         snippet = json.dumps(data, ensure_ascii=False)[:800]
     except (TypeError, ValueError):
         snippet = str(data)[:800]
-    logger.info("Avito stock-management PUT quantity=0 item_id=%s response=%s", item_id, snippet)
+    logger.info(
+        "Avito stock-management PUT quantity=%s item_id=%s response=%s",
+        qty,
+        item_id,
+        snippet,
+    )
     return data
+
+
+async def put_stock_management_stocks_zero(access_token: str, item_id: int) -> Dict[str, Any]:
+    """Выставить остаток 0 (обёртка над ``put_stock_management_stocks``)."""
+    return await put_stock_management_stocks(access_token, item_id, 0)
+
+
+async def post_stock_management_info(access_token: str, item_ids: list) -> Dict[str, Any]:
+    """POST /stock-management/1/info — остатки по списку item_id."""
+    ids = [int(x) for x in item_ids if x is not None]
+    if not ids:
+        return {}
+    return await _request_json(
+        "POST",
+        "/stock-management/1/info",
+        token=access_token,
+        json_data={"item_ids": ids},
+    )
+
+
+async def fetch_account_balance(access_token: str, user_id: int) -> Dict[str, Any]:
+    """GET /core/v1/accounts/{user_id}/balance/ — кошелёк (real + bonus)."""
+    return await _request_json(
+        "GET",
+        f"/core/v1/accounts/{int(user_id)}/balance/",
+        token=access_token,
+    )
+
+
+async def post_cpa_balance_info(access_token: str) -> Dict[str, Any]:
+    """POST /cpa/v2/balanceInfo — CPA-аванс (balance/debt/advance в копейках)."""
+    return await _request_json(
+        "POST",
+        "/cpa/v2/balanceInfo",
+        token=access_token,
+        json_data={},
+    )
+
+
+_STATS_V2_MIN_INTERVAL_SEC = 65.0
+_stats_v2_lock = asyncio.Lock()
+_stats_v2_last_at: float = 0.0
+
+
+async def post_stats_v2_items(
+    access_token: str,
+    user_id: int,
+    payload: dict,
+) -> Dict[str, Any]:
+    """
+    POST /stats/v2/accounts/{user_id}/items — аналитика кабинета.
+
+    Внутренний rate-gate: не чаще одного запроса в 65 сек (иначе Авито даёт 429).
+    """
+    import time as _time
+
+    global _stats_v2_last_at
+    async with _stats_v2_lock:
+        now = _time.monotonic()
+        wait = _STATS_V2_MIN_INTERVAL_SEC - (now - _stats_v2_last_at)
+        if wait > 0:
+            await asyncio.sleep(wait)
+        data = await _request_json(
+            "POST",
+            f"/stats/v2/accounts/{int(user_id)}/items",
+            token=access_token,
+            json_data=payload,
+        )
+        _stats_v2_last_at = _time.monotonic()
+        return data
+
+
+async def post_cpxpromo_promotions(access_token: str, item_ids: list) -> Dict[str, Any]:
+    """POST /cpxpromo/1/getPromotionsByItemIds — активные ставки продвижения."""
+    ids = [int(x) for x in item_ids if x is not None]
+    if not ids:
+        return {"items": []}
+    return await _request_json(
+        "POST",
+        "/cpxpromo/1/getPromotionsByItemIds",
+        token=access_token,
+        json_data={"itemIDs": ids},
+    )
+
+
+async def fetch_ratings_info(access_token: str) -> Dict[str, Any]:
+    """GET /ratings/v1/info — рейтинг продавца."""
+    return await _request_json("GET", "/ratings/v1/info", token=access_token)
+
+
+async def fetch_ratings_reviews(
+    access_token: str,
+    *,
+    offset: int = 0,
+    limit: int = 20,
+) -> Dict[str, Any]:
+    """GET /ratings/v1/reviews — отзывы."""
+    off = max(0, int(offset))
+    lim = max(1, min(50, int(limit)))
+    return await _request_json(
+        "GET",
+        f"/ratings/v1/reviews?offset={off}&limit={lim}",
+        token=access_token,
+    )
+
+
+async def fetch_messenger_chats(
+    access_token: str,
+    user_id: int,
+    *,
+    unread_only: bool = False,
+    limit: int = 50,
+) -> Dict[str, Any]:
+    """GET /messenger/v2/accounts/{user_id}/chats."""
+    lim = max(1, min(100, int(limit)))
+    path = f"/messenger/v2/accounts/{int(user_id)}/chats?limit={lim}"
+    if unread_only:
+        path += "&unread_only=true"
+    return await _request_json("GET", path, token=access_token)
+
+
+async def fetch_orders(
+    access_token: str,
+    *,
+    page: int = 1,
+    limit: int = 20,
+) -> Dict[str, Any]:
+    """GET /order-management/1/orders — заказы (в т.ч. самовывоз)."""
+    page_n = max(1, int(page))
+    lim = max(1, min(50, int(limit)))
+    return await _request_json(
+        "GET",
+        f"/order-management/1/orders?page={page_n}&limit={lim}",
+        token=access_token,
+    )
 
 
 async def post_item_update(access_token: str, user_id: int, item_id: int, body: dict) -> Dict[str, Any]:

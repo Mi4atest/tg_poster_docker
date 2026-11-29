@@ -25,11 +25,18 @@ def truncate_note_button(body: str, limit: int = 28) -> str:
     return text[: limit - 1] + "…"
 
 
-def format_home_html(notes: list[dict[str, Any]], sales_html: str) -> str:
+def format_home_html(
+    notes: list[dict[str, Any]],
+    sales_html: str,
+    *,
+    avito_status_line: str = "",
+) -> str:
     parts: list[str] = []
     notes_block = format_notes_html(notes)
     if notes_block:
         parts.append(notes_block)
+    if avito_status_line:
+        parts.append(html.escape(avito_status_line))
     if sales_html:
         parts.append("<b>Сводка месяца</b>\n" + sales_html)
     return "\n\n".join(parts) if parts else "Главное меню"

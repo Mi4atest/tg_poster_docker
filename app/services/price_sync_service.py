@@ -307,6 +307,20 @@ class PriceSyncService:
         finally:
             db.close()
 
+    async def _record_avito_price_error(
+        self, avito_item_id: int, error: Optional[str]
+    ) -> None:
+        """Сохранить/очистить флаг битой карточки Авито (400 Required parameters)."""
+        try:
+            from app.db.avito_cabinet_queries import set_item_price_error
+            from app.db.database import run_db
+
+            await run_db(set_item_price_error, int(avito_item_id), error)
+        except Exception:
+            logger.debug(
+                "Failed to record Avito price error item_id=%s", avito_item_id, exc_info=True
+            )
+
     async def _process_price_job(self, bot: Bot, job: PlatformSyncJob) -> None:
         job.status = JobStatus.RUNNING
         job.attempt += 1
@@ -352,15 +366,27 @@ class PriceSyncService:
         if product_dict.get("avito_item_id"):
             try:
                 from app.integrations.avito import actions as avito_actions
+                from app.integrations.avito.http_client import AvitoApiError
                 from app.utils.avito_listing_price import resolve_avito_listing_price
 
                 item_id = int(str(product_dict["avito_item_id"]).strip())
                 avito_price = resolve_avito_listing_price(product_dict, int(job.price_value))
                 await avito_actions.update_item_price_rub(item_id, avito_price)
                 pr.avito = True
+                await self._record_avito_price_error(item_id, None)
             except Exception as e:
                 logger.error("Avito price sync failed product_id=%s: %s", job.product_id, e)
                 pr.avito = False
+                try:
+                    item_id = int(str(product_dict["avito_item_id"]).strip())
+                except (TypeError, ValueError):
+                    item_id = 0
+                if item_id and isinstance(e, AvitoApiError) and e.status == 400:
+                    body = (e.body or str(e) or "")[:200]
+                    if "required parameters" in body.lower() or "should edit" in body.lower():
+                        await self._record_avito_price_error(
+                            item_id, "Required parameters are not filled"
+                        )
         else:
             pr.avito = None
 

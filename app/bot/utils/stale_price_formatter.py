@@ -130,6 +130,8 @@ def _format_history_line(entry: dict[str, Any]) -> str:
 def format_stale_detail_text(
     product: dict[str, Any],
     history: list[dict[str, Any]],
+    *,
+    avito_stats_line: str = "",
 ) -> str:
     """Экран истории цен по одному товару."""
     name = product.get("name") or "Без названия"
@@ -141,9 +143,10 @@ def format_stale_detail_text(
     lines = [
         f"📦 <b>{name}</b>",
         f"💵 Сейчас: {price} · {days}д. без смены · {sale_days}д. в продаже",
-        "",
-        "📈 <b>История цен:</b>",
     ]
+    if avito_stats_line:
+        lines.append(avito_stats_line)
+    lines.extend(["", "📈 <b>История цен:</b>"])
     if not history:
         lines.append("<i>Записей пока нет</i>")
     else:

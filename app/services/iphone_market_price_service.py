@@ -300,6 +300,25 @@ class IphoneMarketPriceService:
 
         if self._blocked_until and self._blocked_until > now:
             mins = max(1, int((self._blocked_until - now).total_seconds() / 60) + 1)
+            # #region agent log
+            try:
+                from app.integrations.avito.debug_agent_log import agent_dbg
+
+                agent_dbg(
+                    "D",
+                    "iphone_market_price_service.py:memory_block",
+                    "live skipped by memory_block cooldown",
+                    {
+                        "mins": mins,
+                        "blocked_until": self._blocked_until.isoformat(),
+                        "source": source,
+                        "key": key[:80],
+                    },
+                    run_id="pre",
+                )
+            except Exception:
+                pass
+            # #endregion
             log_market("skip", CODE_AVITO_BLOCK, wait_mins=mins, source="memory_block")
             return user_notice(CODE_AVITO_BLOCK, wait_mins=mins)
         failed_until = self._failed_until.get(key)
@@ -516,11 +535,20 @@ class IphoneMarketPriceService:
                         from app.integrations.avito.debug_agent_log import agent_dbg
 
                         agent_dbg(
-                            "B",
+                            "D",
                             "iphone_market_price_service.py:blocked",
                             "live classified as block",
-                            {"source": source, "soft": soft, "cooldown": cooldown},
-                            run_id="wl",
+                            {
+                                "source": source,
+                                "soft": soft,
+                                "cooldown": cooldown,
+                                "code": code,
+                                "error": str(exc)[:240],
+                                "blocked_until": self._blocked_until.isoformat()
+                                if self._blocked_until
+                                else None,
+                            },
+                            run_id="pre",
                         )
                     except Exception:
                         pass
@@ -622,6 +650,25 @@ class IphoneMarketPriceService:
 
     async def list_recent_reports(self, *, limit: Optional[int] = None) -> list[dict]:
         return await run_db(list_recent_market_snapshots, limit=limit)
+
+    def clear_live_cooldowns(self, *, reason: str = "") -> None:
+        """Сбросить in-memory паузы после смены прокси/ключа SPFA."""
+        self._blocked_until = None
+        self._failed_until.clear()
+        # #region agent log
+        try:
+            from app.integrations.avito.debug_agent_log import agent_dbg
+
+            agent_dbg(
+                "D",
+                "iphone_market_price_service.py:clear_live_cooldowns",
+                "cleared memory cooldowns",
+                {"reason": (reason or "")[:80]},
+                run_id="post-fix",
+            )
+        except Exception:
+            pass
+        # #endregion
 
 
 _service: Optional[IphoneMarketPriceService] = None

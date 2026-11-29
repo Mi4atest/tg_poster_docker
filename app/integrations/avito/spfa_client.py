@@ -58,13 +58,85 @@ def proxy_url(proxy: str) -> str:
     return value
 
 
-def validate_proxy_for_mobile(proxy: str) -> str:
+def proxy_fingerprint(proxy: str) -> dict[str, Any]:
+    """Безопасный отпечаток прокси для логов (без логина/пароля)."""
     value = (proxy or "").strip()
-    if not value or "@" not in value:
+    if not value:
+        return {"set": False}
+    has_scheme = "://" in value
+    has_at = "@" in value
+    host_part = value.split("@", 1)[-1] if has_at else value
+    if has_scheme and "://" in host_part:
+        host_part = host_part.split("://", 1)[-1]
+    host_part = host_part.split("/", 1)[0]
+    return {
+        "set": True,
+        "len": len(value),
+        "has_scheme": has_scheme,
+        "has_at": has_at,
+        "host_port": host_part[:80] if has_at else "",
+        "userpass_only": (not has_at and value.count(":") == 1),
+    }
+
+
+def normalize_market_proxy(proxy: str) -> str:
+    """Привести прокси к виду login:password@host:port для SPFA mobile.
+
+    Поддерживает распространённые вставки:
+    - login:password@host:port
+    - http(s)://login:password@host:port
+    - host:port:login:password
+    """
+    value = (proxy or "").strip()
+    if not value:
         raise SpfaError(
             "Для mobile cookies SPFA нужен прокси вида login:password@host:port"
         )
-    return value
+
+    if "://" in value:
+        value = value.split("://", 1)[-1].strip()
+
+    if "@" in value:
+        left, right = value.rsplit("@", 1)
+        left = left.strip()
+        right = right.strip().rstrip("/")
+        if not left or ":" not in left:
+            raise SpfaError(
+                "Прокси без login:password. Нужен вид login:password@host:port"
+            )
+        host = right.split("/", 1)[0].strip()
+        if ":" not in host:
+            raise SpfaError(
+                "Прокси без порта. Нужен вид login:password@host:port "
+                f"(сейчас host={host!r})"
+            )
+        host_name, port = host.rsplit(":", 1)
+        if not host_name or not port.isdigit():
+            raise SpfaError(
+                "Прокси: порт должен быть числом. Формат login:password@host:port"
+            )
+        return f"{left}@{host_name}:{port}"
+
+    # host:port:login:password (часто копируют из панелей)
+    parts = value.split(":")
+    if len(parts) == 4 and parts[1].isdigit():
+        host, port, login, password = parts
+        if host and login and password:
+            return f"{login}:{password}@{host}:{port}"
+
+    if len(parts) == 2 and not parts[1].isdigit():
+        raise SpfaError(
+            "В прокси только login:password — нет @host:port. "
+            "Скопируйте полную строку из кабинета: login:password@host:port"
+        )
+
+    raise SpfaError(
+        "Для mobile cookies SPFA нужен прокси вида login:password@host:port"
+    )
+
+
+def validate_proxy_for_mobile(proxy: str) -> str:
+    return normalize_market_proxy(proxy)
 
 
 class SpfaClient:
@@ -194,7 +266,51 @@ class SpfaClient:
             if self.proxy:
                 payload["proxy"] = self.proxy
 
-        data = await self._post(path, payload)
+        # #region agent log
+        try:
+            from app.integrations.avito.debug_agent_log import agent_dbg
+
+            agent_dbg(
+                "A" if mobile else "C",
+                "spfa_client.py:purchase_cookies:start",
+                "purchase cookies request",
+                {
+                    "mobile": mobile,
+                    "path": path,
+                    "proxy": proxy_fingerprint(self.proxy),
+                    "api_key_set": bool(self.api_key),
+                    "api_key_len": len(self.api_key or ""),
+                },
+                run_id="pre",
+            )
+        except Exception:
+            pass
+        # #endregion
+
+        try:
+            data = await self._post(path, payload)
+        except SpfaError as exc:
+            # #region agent log
+            try:
+                from app.integrations.avito.debug_agent_log import agent_dbg
+
+                agent_dbg(
+                    "B" if mobile else "C",
+                    "spfa_client.py:purchase_cookies:error",
+                    "purchase cookies failed",
+                    {
+                        "mobile": mobile,
+                        "path": path,
+                        "error": str(exc)[:240],
+                        "error_type": type(exc).__name__,
+                        "proxy": proxy_fingerprint(self.proxy),
+                    },
+                    run_id="pre",
+                )
+            except Exception:
+                pass
+            # #endregion
+            raise
         results = data.get("results") or {}
         cookies = results.get("cookies")
         if not isinstance(cookies, dict) or not cookies:
@@ -255,14 +371,52 @@ class SpfaClient:
                         exc,
                         cached.cookie_id,
                     )
+                    # #region agent log
+                    try:
+                        from app.integrations.avito.debug_agent_log import agent_dbg
+
+                        agent_dbg(
+                            "B",
+                            "spfa_client.py:get_cookies:keep_desktop_cache",
+                            "mobile fail keep desktop cache",
+                            {
+                                "error": str(exc)[:240],
+                                "cached_id": cached.cookie_id,
+                                "proxy": proxy_fingerprint(self.proxy),
+                            },
+                            run_id="pre",
+                        )
+                    except Exception:
+                        pass
+                    # #endregion
                     return cached
             return cached
         want_mobile = prefer_mobile and bool(self.proxy)
         try:
             return await self.purchase_cookies(mobile=want_mobile)
-        except SpfaError:
+        except SpfaError as exc:
             if want_mobile:
-                logger.warning("SPFA mobile purchase failed; fallback to desktop cookies")
+                logger.warning(
+                    "SPFA mobile purchase failed (%s); fallback to desktop cookies",
+                    exc,
+                )
+                # #region agent log
+                try:
+                    from app.integrations.avito.debug_agent_log import agent_dbg
+
+                    agent_dbg(
+                        "B",
+                        "spfa_client.py:get_cookies:fallback_desktop",
+                        "mobile fail fallback desktop",
+                        {
+                            "error": str(exc)[:240],
+                            "proxy": proxy_fingerprint(self.proxy),
+                        },
+                        run_id="pre",
+                    )
+                except Exception:
+                    pass
+                # #endregion
                 return await self.purchase_cookies(mobile=False)
             raise
 

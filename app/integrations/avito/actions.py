@@ -232,6 +232,61 @@ async def fetch_item_info(item_id: int) -> Dict[str, Any]:
     return await avito_http.fetch_item(token, user_id, item_id)
 
 
+async def fetch_cpa_balance() -> Dict[str, Any]:
+    token = await get_access_token()
+    return await avito_http.post_cpa_balance_info(token)
+
+
+async def fetch_wallet_balance() -> Dict[str, Any]:
+    token = await get_access_token()
+    user_id = await get_avito_user_id()
+    return await avito_http.fetch_account_balance(token, user_id)
+
+
+async def fetch_stats_v2(payload: Dict[str, Any]) -> Dict[str, Any]:
+    token = await get_access_token()
+    user_id = await get_avito_user_id()
+    return await avito_http.post_stats_v2_items(token, user_id, payload)
+
+
+async def fetch_cpxpromo_promotions(item_ids: List[int]) -> Dict[str, Any]:
+    token = await get_access_token()
+    return await avito_http.post_cpxpromo_promotions(token, item_ids)
+
+
+async def fetch_ratings() -> Dict[str, Any]:
+    token = await get_access_token()
+    return await avito_http.fetch_ratings_info(token)
+
+
+async def fetch_reviews(*, offset: int = 0, limit: int = 20) -> Dict[str, Any]:
+    token = await get_access_token()
+    return await avito_http.fetch_ratings_reviews(token, offset=offset, limit=limit)
+
+
+async def fetch_chats(*, unread_only: bool = False, limit: int = 50) -> Dict[str, Any]:
+    token = await get_access_token()
+    user_id = await get_avito_user_id()
+    return await avito_http.fetch_messenger_chats(
+        token, user_id, unread_only=unread_only, limit=limit
+    )
+
+
+async def fetch_orders(*, page: int = 1, limit: int = 20) -> Dict[str, Any]:
+    token = await get_access_token()
+    return await avito_http.fetch_orders(token, page=page, limit=limit)
+
+
+async def fetch_stock_info(item_ids: List[int]) -> Dict[str, Any]:
+    token = await get_access_token()
+    return await avito_http.post_stock_management_info(token, item_ids)
+
+
+async def set_stock_quantity(item_id: int, quantity: int) -> Dict[str, Any]:
+    token = await get_access_token()
+    return await avito_http.put_stock_management_stocks(token, item_id, quantity)
+
+
 async def try_create_item_via_zero_slot(body: Dict[str, Any]) -> Tuple[Optional[int], Optional[str], Dict[str, Any]]:
     """
     Попытка создать объявление: POST .../items/0/ с телом (часть контрактов Авито для черновика).

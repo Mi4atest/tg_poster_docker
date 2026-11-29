@@ -115,6 +115,8 @@ def _leaders(rows: list[tuple[str, int]]) -> list[tuple[str, int]]:
 def format_monthly_sales_html(
     products: list[dict[str, Any]],
     month_name: str,
+    *,
+    avito_spend_line: str = "",
 ) -> str:
     """Раскрываемый блок: превью в первой строке, полный список внутри."""
     used, new = split_used_and_new(products)
@@ -136,5 +138,7 @@ def format_monthly_sales_html(
         lines.append("—— новые ——")
         for name, n in new_rows:
             lines.append(f"{html.escape(name)} — {n}")
+    if avito_spend_line:
+        lines.append(html.escape(avito_spend_line))
     body = "\n".join(lines)
     return f"<blockquote expandable>{body}</blockquote>"

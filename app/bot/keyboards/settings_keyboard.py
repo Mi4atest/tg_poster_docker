@@ -381,12 +381,19 @@ def get_integration_platform_keyboard(platform: str) -> InlineKeyboardMarkup:
     elif platform == "avito":
         from app.services.settings_service import get_settings_service
 
-        minus_3000 = get_settings_service().is_avito_new_iphone_price_minus_3000_enabled()
+        svc = get_settings_service()
+        minus_3000 = svc.is_avito_new_iphone_price_minus_3000_enabled()
         minus_3000_label = (
             "Цена Avito −3000 (новые iPhone): вкл"
             if minus_3000
             else "Цена Avito −3000 (новые iPhone): выкл"
         )
+        stock_sync = svc.is_avito_new_stock_sync_enabled()
+        stock_label = (
+            "Остатки новых → Авито: вкл" if stock_sync else "Остатки новых → Авито: выкл"
+        )
+        cabinet = svc.is_avito_cabinet_enabled()
+        cabinet_label = "Кабинет Авито: вкл" if cabinet else "Кабинет Авито: выкл"
         buttons = [
             [InlineKeyboardButton(text="Client ID", callback_data="settings_edit_integration_avito_client_id")],
             [InlineKeyboardButton(text="Client Secret", callback_data="settings_edit_integration_avito_client_secret")],
@@ -397,6 +404,14 @@ def get_integration_platform_keyboard(platform: str) -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text="Мультиобъявление: вкл/выкл", callback_data="settings_avito_toggle_multi")],
             [InlineKeyboardButton(text="Доставка: следующий режим", callback_data="settings_avito_cycle_delivery")],
             [InlineKeyboardButton(text=minus_3000_label, callback_data="settings_avito_toggle_new_iphone_minus_3000")],
+            [InlineKeyboardButton(text=cabinet_label, callback_data="settings_avito_toggle_cabinet")],
+            [InlineKeyboardButton(text=stock_label, callback_data="settings_avito_toggle_stock_sync")],
+            [
+                InlineKeyboardButton(
+                    text="Порог баланса (₽)",
+                    callback_data="settings_edit_integration_avito_low_balance_rub",
+                )
+            ],
         ]
     elif platform == "instagram":
         buttons = [

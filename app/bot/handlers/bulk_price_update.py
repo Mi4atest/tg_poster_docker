@@ -23,14 +23,25 @@ from app.bot.keyboards.bulk_price_keyboard import (
 from app.bot.handlers.new_products_management import safe_edit_message
 from app.bot.handlers.product_management import execute_product_price_update
 from app.db.database import run_db
-from app.utils.bulk_price_matcher import BulkMatchResult, MatchStatus, match_bulk_lines
-from app.utils.bulk_price_parser import BulkPriceNewItemLine, parse_bulk_price_input
+from app.utils.bulk_price_matcher import (
+    BulkMatchResult,
+    FullPriceMatchReport,
+    MatchStatus,
+    match_bulk_lines,
+    match_full_price_list,
+)
+from app.utils.bulk_price_parser import (
+    BulkPriceNewItemLine,
+    detect_bulk_input_format,
+    parse_bulk_price_input,
+)
 from app.utils.price_change import (
     PriceChangeLevel,
     analyze_price_change,
     format_price_change_confirm_prompt,
     format_price_change_html_lines,
 )
+from app.utils.price_list_engine import format_channel_diff_messages
 
 logger = logging.getLogger(__name__)
 router = Router()
@@ -121,7 +132,11 @@ def _format_result_line(prefix: str, r: BulkMatchResult) -> str:
     return f"{prefix} {label}"
 
 
-def _preview_header(results: List[BulkMatchResult]) -> str:
+def _preview_header(
+    results: List[BulkMatchResult],
+    *,
+    full_report: Optional[FullPriceMatchReport] = None,
+) -> str:
     new_items = [r for r in results if r.status == MatchStatus.NEW_ITEM]
     ready = [r for r in results if r.is_ready and not r.is_critical]
     critical = [r for r in results if r.is_ready and r.is_critical]
@@ -129,19 +144,30 @@ def _preview_header(results: List[BulkMatchResult]) -> str:
     ambiguous = [r for r in results if r.status == MatchStatus.AMBIGUOUS]
     not_found = [r for r in results if r.status == MatchStatus.NOT_FOUND]
 
-    lines = [
-        "⚡ <b>Пакетное обновление цен</b>",
-        "",
-        f"Всего строк: {len(results)}",
-        f"✅ Готово к применению: {len(ready)}",
-        f"🚨 Крупное изменение (по одной): {len(critical)}",
-        f"⚠️ Расхождение с базой: {len(mismatch)}",
-        f"❓ Неоднозначно: {len(ambiguous)}",
-        f"❌ Не найдено: {len(not_found)}",
-        f"🆕 Новые позиции (инфо): {len(new_items)}",
-    ]
+    lines = ["⚡ <b>Пакетное обновление цен</b>", ""]
+    if full_report is not None:
+        lines.append(f"📄 Полный прайс (позиций с ценой): {full_report.total_priced}")
+        lines.append(f"➖ Без изменений: {full_report.unchanged_count}")
+        if full_report.skipped_non_catalog_count:
+            lines.append(f"⏭ Вне каталога новых: {full_report.skipped_non_catalog_count}")
+    else:
+        lines.append(f"Всего строк: {len(results)}")
+
+    lines.extend(
+        [
+            f"✅ Готово к применению: {len(ready)}",
+            f"🚨 Крупное изменение (по одной): {len(critical)}",
+            f"⚠️ Расхождение с базой: {len(mismatch)}",
+            f"❓ Неоднозначно: {len(ambiguous)}",
+            f"❌ Не найдено: {len(not_found)}",
+            f"🆕 Новые позиции (инфо): {len(new_items)}",
+        ]
+    )
     if not ready and not critical:
-        lines.extend(["", "<i>Нет позиций для автоматического применения.</i>"])
+        if full_report is not None and full_report.unchanged_count > 0:
+            lines.extend(["", "<i>Все найденные позиции уже совпадают с базой.</i>"])
+        else:
+            lines.extend(["", "<i>Нет позиций для автоматического применения.</i>"])
     return "\n".join(lines)
 
 
@@ -202,12 +228,26 @@ def _split_text_chunks(parts: List[str], max_len: int = TELEGRAM_TEXT_LIMIT) -> 
     return chunks or [""]
 
 
-def _format_preview_messages(results: List[BulkMatchResult]) -> List[str]:
-    header = _preview_header(results)
+def _format_preview_messages(
+    results: List[BulkMatchResult],
+    *,
+    full_report: Optional[FullPriceMatchReport] = None,
+) -> List[str]:
+    header = _preview_header(results, full_report=full_report)
     details = _preview_detail_lines(results)
     if not details:
         return [header]
     return _split_text_chunks([header, *details])
+
+
+def _format_channel_diff_messages(results: List[BulkMatchResult]) -> List[str]:
+    """Формирует копируемые блоки diff для канала в формате локального скрипта."""
+    entries = [
+        (r.display_label or r.line.raw_label, r.line.old_rub, r.line.new_rub)
+        for r in results
+        if r.status == MatchStatus.MATCHED
+    ]
+    return format_channel_diff_messages(entries, max_len=TELEGRAM_TEXT_LIMIT)
 
 
 async def _send_preview(
@@ -217,8 +257,9 @@ async def _send_preview(
     ready_count: int,
     critical_count: int,
     mismatch_count: int,
+    full_report: Optional[FullPriceMatchReport] = None,
 ) -> None:
-    parts = _format_preview_messages(results)
+    parts = _format_preview_messages(results, full_report=full_report)
     keyboard = get_bulk_price_preview_keyboard(
         ready_count,
         critical_count=critical_count,
@@ -231,6 +272,11 @@ async def _send_preview(
             parse_mode="HTML",
             reply_markup=keyboard if is_last else None,
         )
+
+
+async def _send_channel_diff(message: Message, results: List[BulkMatchResult]) -> None:
+    for text in _format_channel_diff_messages(results):
+        await message.answer(text, parse_mode="HTML")
 
 
 def _summary_text(
@@ -402,10 +448,11 @@ async def bulk_price_start(callback: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(BulkPriceUpdate.waiting_for_list)
     text = (
         "⚡ <b>Пакетное обновление цен</b>\n\n"
-        "Вставьте список цен в формате:\n"
+        "Вставьте <b>полный прайс целиком</b> (последнее сообщение с ценами) — "
+        "сравню с базой и покажу только изменения.\n\n"
+        "Также по-прежнему поддерживается готовый diff:\n"
         "<code>17 256 🔵(esim) -: 67900 → 68500 (-400₽)</code>\n"
-        "<code>iPad 11 (A16 ) 128 - blue: 34500 → 33900 (-600₽)</code>\n\n"
-        "Каждая строка — отдельная позиция. Пустые строки игнорируются."
+        "<code>iPad 11 (A16 ) 128 - blue: 34500 → 33900 (-600₽)</code>"
     )
     await safe_edit_message(
         callback.message,
@@ -432,40 +479,55 @@ async def bulk_price_receive(message: Message, state: FSMContext) -> None:
         await message.answer("❌ Отправьте непустой список цен.")
         return
 
-    lines = parse_bulk_price_input(text)
-    price_lines, new_item_lines, _skipped = lines
-
-    if not price_lines and not new_item_lines:
-        await message.answer(
-            "❌ Не удалось распознать ни одной строки.\n"
-            "Формат: <code>название: 67900 → 68500</code>",
-            parse_mode="HTML",
-        )
-        return
-
     try:
         await message.bot.send_chat_action(message.chat.id, ChatAction.TYPING)
     except Exception:
         pass
 
-    results = await run_db(match_bulk_lines, price_lines)
-    for item in new_item_lines:
-        from app.utils.bulk_price_parser import BulkPriceLine, parse_label
+    input_format = detect_bulk_input_format(text)
+    full_report: Optional[FullPriceMatchReport] = None
 
-        pseudo = BulkPriceLine(
-            raw_label=item.raw_label,
-            old_rub=0,
-            new_rub=item.new_rub,
-            line_no=item.line_no,
-        )
-        results.append(
-            BulkMatchResult(
-                line=pseudo,
-                parsed=parse_label(item.raw_label),
-                status=MatchStatus.NEW_ITEM,
-                display_label=item.raw_label,
+    if input_format == "diff":
+        price_lines, new_item_lines, _skipped = parse_bulk_price_input(text)
+        if not price_lines and not new_item_lines:
+            await message.answer(
+                "❌ Не удалось распознать ни одной строки.\n"
+                "Отправьте полный прайс целиком или список в формате:\n"
+                "<code>название: 67900 → 68500</code>",
+                parse_mode="HTML",
             )
-        )
+            return
+
+        results = await run_db(match_bulk_lines, price_lines)
+        for item in new_item_lines:
+            from app.utils.bulk_price_parser import BulkPriceLine, parse_label
+
+            pseudo = BulkPriceLine(
+                raw_label=item.raw_label,
+                old_rub=0,
+                new_rub=item.new_rub,
+                line_no=item.line_no,
+            )
+            results.append(
+                BulkMatchResult(
+                    line=pseudo,
+                    parsed=parse_label(item.raw_label),
+                    status=MatchStatus.NEW_ITEM,
+                    display_label=item.raw_label,
+                )
+            )
+    else:
+        full_report = await run_db(match_full_price_list, text)
+        if full_report.total_priced == 0:
+            await message.answer(
+                "❌ Не удалось распознать ни одной позиции с ценой.\n"
+                "Отправьте полный прайс целиком или список в формате:\n"
+                "<code>название: 67900 → 68500</code>",
+                parse_mode="HTML",
+            )
+            return
+        results = list(full_report.results)
+
     results.sort(key=lambda r: r.line.line_no)
     await _save_results(state, results)
     await state.set_state(None)
@@ -479,7 +541,10 @@ async def bulk_price_receive(message: Message, state: FSMContext) -> None:
         ready_count=ready_count,
         critical_count=critical_count,
         mismatch_count=mismatch_count,
+        full_report=full_report,
     )
+    if full_report is not None:
+        await _send_channel_diff(message, results)
 
 
 @router.callback_query(F.data == "bulk_price_critical_start")

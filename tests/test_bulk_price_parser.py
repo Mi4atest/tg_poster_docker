@@ -304,3 +304,32 @@ def test_parse_label_junk_suffix():
     assert p.memory == "256"
     assert p.storage == "1+1"
     assert p.color == "⚪️"
+
+
+def test_parse_label_iphone_14_with_em_dash():
+    p = parse_label("14 128GB — 🔵")
+    assert p.category == "iphone"
+    assert p.model == "14"
+    assert p.memory == "128"
+    assert p.color == "🔵"
+
+
+def test_parse_label_macbook_not_iphone():
+    p = parse_label("MacBook Neo 8/256")
+    assert p.category == "other"
+
+
+def test_detect_bulk_input_format():
+    from app.utils.bulk_price_parser import detect_bulk_input_format
+
+    assert detect_bulk_input_format(SAMPLE_LIST) == "diff"
+    assert (
+        detect_bulk_input_format("17 256GB ⚫️ eSim: Новый элемент, цена: 75500")
+        == "diff"
+    )
+    assert (
+        detect_bulk_input_format(
+            "📱 iPhone (новые)\n\niPhone 17\n• 256GB ⚫️ Sim+eSim — 76500₽"
+        )
+        == "full_price_list"
+    )

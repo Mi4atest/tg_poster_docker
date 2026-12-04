@@ -249,6 +249,7 @@ def _normalize_model_text(text: str) -> str:
     # «от» после гомоглифов становится «ot»
     s = re.sub(r"\b(?:от|ot)\b", " ", s, flags=re.IGNORECASE)
     s = s.replace('"', " ").replace("″", " ").replace("”", " ")
+    s = s.replace("—", " ").replace("–", " ")
     s = re.sub(r"\b\d+\s*(?:GB|Gb|gb)\b", " ", s)
     s = s.replace(" -", " ").replace("- ", " ").strip(" -,")
     low = s.lower()
@@ -354,6 +355,9 @@ def parse_label(raw_label: str) -> ParsedLabel:
     if airtag:
         return ParsedLabel(category="airtag", model=airtag, condition=condition)
 
+    if "macbook" in low_raw or "vision" in low_raw:
+        return ParsedLabel(category="other", model=raw, condition=condition)
+
     if "ipad" in low_raw:
         label = raw
         label, storage = _extract_storage(label)
@@ -418,6 +422,17 @@ def parse_label(raw_label: str) -> ParsedLabel:
 def parse_bulk_price_text(text: str) -> List[BulkPriceLine]:
     lines, _new, _skip = parse_bulk_price_input(text)
     return lines
+
+
+def detect_bulk_input_format(text: str) -> str:
+    """Определяет формат входа: 'diff' (old → new / Новый элемент) или 'full_price_list'."""
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if _LINE_RE.match(line) or _NEW_ITEM_RE.match(line):
+            return "diff"
+    return "full_price_list"
 
 
 def parse_bulk_price_input(

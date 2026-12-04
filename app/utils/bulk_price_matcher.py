@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Dict, List, Optional
 
@@ -10,6 +10,11 @@ from sqlalchemy import text
 
 from app.db.database import SessionLocal
 from app.utils.bulk_price_parser import BulkPriceLine, ParsedLabel, parse_label
+from app.utils.price_list_engine import (
+    NON_CATALOG_CATEGORIES,
+    NON_CATALOG_CONDITIONS,
+    parse_prices,
+)
 from app.utils.iphone_parser import (
     get_iphone_version_from_model,
     get_short_model_key_for_new,
@@ -224,17 +229,58 @@ def fetch_active_new_products() -> List[dict]:
     return [dict(r) for r in rows]
 
 
-def match_bulk_lines(
-    lines: List[BulkPriceLine],
-    products: Optional[List[dict]] = None,
-) -> List[BulkMatchResult]:
-    catalog = products if products is not None else fetch_active_new_products()
+@dataclass
+class FullPriceMatchReport:
+    """Результат сопоставления полного прайс-листа с текущими ценами в БД."""
+
+    results: List[BulkMatchResult]
+    total_priced: int
+    unchanged_count: int
+    skipped_non_catalog_count: int
+
+
+def _build_catalog_index(catalog: List[dict]) -> Dict[tuple, List[dict]]:
     keyed: Dict[tuple, List[dict]] = {}
     for p in catalog:
         key = _product_key(p)
         if key is None:
             continue
         keyed.setdefault(key.as_tuple(), []).append(p)
+    return keyed
+
+
+def _find_unique_matches(want: ProductMatchKey, keyed: Dict[tuple, List[dict]]) -> List[dict]:
+    matches: List[dict] = []
+    for key_tuple, prods in keyed.items():
+        cat, model, mem, color, storage, size = key_tuple
+        have = ProductMatchKey(
+            category=cat,
+            model=model,
+            memory=mem or None,
+            color=color or None,
+            storage=storage or None,
+            size=size or None,
+        )
+        if _keys_match(want, have):
+            matches.extend(prods)
+
+    unique: List[dict] = []
+    seen: set[int] = set()
+    for p in matches:
+        pid = p["id"]
+        if pid in seen:
+            continue
+        seen.add(pid)
+        unique.append(p)
+    return unique
+
+
+def match_bulk_lines(
+    lines: List[BulkPriceLine],
+    products: Optional[List[dict]] = None,
+) -> List[BulkMatchResult]:
+    catalog = products if products is not None else fetch_active_new_products()
+    keyed = _build_catalog_index(catalog)
 
     results: List[BulkMatchResult] = []
     used_product_ids: set[int] = set()
@@ -242,22 +288,10 @@ def match_bulk_lines(
     for line in lines:
         parsed = parse_label(line.raw_label)
         want = _parsed_to_key(parsed)
-        matches: List[dict] = []
-        for key_tuple, prods in keyed.items():
-            cat, model, mem, color, storage, size = key_tuple
-            have = ProductMatchKey(
-                category=cat,
-                model=model,
-                memory=mem or None,
-                color=color or None,
-                storage=storage or None,
-                size=size or None,
-            )
-            if _keys_match(want, have):
-                matches.extend(prods)
+        unique = _find_unique_matches(want, keyed)
 
         display = line.raw_label
-        if not matches:
+        if not unique:
             results.append(
                 BulkMatchResult(
                     line=line,
@@ -267,15 +301,6 @@ def match_bulk_lines(
                 )
             )
             continue
-
-        unique = []
-        seen = set()
-        for p in matches:
-            pid = p["id"]
-            if pid in seen:
-                continue
-            seen.add(pid)
-            unique.append(p)
 
         if len(unique) > 1:
             results.append(
@@ -334,3 +359,107 @@ def match_bulk_lines(
         )
 
     return results
+
+
+def _engine_sim_to_storage(sim: Optional[str]) -> Optional[str]:
+    if sim == "dualsim":
+        return "1+1"
+    if sim == "esim":
+        return "esim"
+    return None
+
+
+def match_full_price_list(
+    text: str,
+    products: Optional[List[dict]] = None,
+) -> FullPriceMatchReport:
+    """Разбирает полный прайс, сравнивает с ценами в БД и возвращает только изменения и проблемы."""
+    parsed_list = parse_prices(text)
+    catalog = products if products is not None else fetch_active_new_products()
+    keyed = _build_catalog_index(catalog)
+
+    results: List[BulkMatchResult] = []
+    used_product_ids: set[int] = set()
+    total_priced = 0
+    unchanged_count = 0
+    skipped_non_catalog_count = 0
+
+    for item in parsed_list.by_key.values():
+        if item.price is None:
+            continue
+        total_priced += 1
+
+        if item.condition in NON_CATALOG_CONDITIONS or item.category in NON_CATALOG_CATEGORIES:
+            skipped_non_catalog_count += 1
+            continue
+
+        display = item.display_name
+        parsed = parse_label(display)
+        if parsed.category == "iphone" and not parsed.storage and item.sim:
+            mapped_storage = _engine_sim_to_storage(item.sim)
+            if mapped_storage:
+                parsed = replace(parsed, storage=mapped_storage)
+
+        want = _parsed_to_key(parsed)
+        unique = _find_unique_matches(want, keyed)
+
+        if not unique:
+            line = BulkPriceLine(raw_label=display, old_rub=0, new_rub=item.price, line_no=item.line_no)
+            results.append(
+                BulkMatchResult(
+                    line=line,
+                    parsed=parsed,
+                    status=MatchStatus.NOT_FOUND,
+                    display_label=display,
+                )
+            )
+            continue
+
+        if len(unique) > 1 or unique[0]["id"] in used_product_ids:
+            line = BulkPriceLine(raw_label=display, old_rub=0, new_rub=item.price, line_no=item.line_no)
+            results.append(
+                BulkMatchResult(
+                    line=line,
+                    parsed=parsed,
+                    status=MatchStatus.AMBIGUOUS,
+                    candidates=unique,
+                    display_label=display,
+                )
+            )
+            continue
+
+        product = unique[0]
+        pid = product["id"]
+        used_product_ids.add(pid)
+
+        db_price = price_string_to_int_rub(product.get("price")) or 0
+        if db_price == item.price:
+            unchanged_count += 1
+            continue
+
+        line = BulkPriceLine(
+            raw_label=display,
+            old_rub=db_price,
+            new_rub=item.price,
+            line_no=item.line_no,
+        )
+        price_change = analyze_price_change(db_price, item.price)
+        results.append(
+            BulkMatchResult(
+                line=line,
+                parsed=parsed,
+                status=MatchStatus.MATCHED,
+                product_id=pid,
+                product_name=product.get("name"),
+                db_price_rub=db_price,
+                price_change=price_change,
+                display_label=display,
+            )
+        )
+
+    return FullPriceMatchReport(
+        results=results,
+        total_priced=total_priced,
+        unchanged_count=unchanged_count,
+        skipped_non_catalog_count=skipped_non_catalog_count,
+    )

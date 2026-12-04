@@ -10,6 +10,7 @@ def get_settings_root_keyboard(*, is_admin: bool = True) -> InlineKeyboardMarkup
         [InlineKeyboardButton(text="📊 Оценка рынка Avito", callback_data="settings_avito_market")],
         [InlineKeyboardButton(text="🗂 Отчёты и списки", callback_data="settings_reports")],
         [InlineKeyboardButton(text="🏷️ Ценники", callback_data="settings_price_tags")],
+        [InlineKeyboardButton(text="📋 Парсер 1С", callback_data="settings_1c_parser")],
         [InlineKeyboardButton(text="💾 Резервное копирование", callback_data="settings_backup")],
     ]
     if is_admin:
@@ -498,6 +499,28 @@ def get_settings_price_tags_keyboard(markup_percent: int) -> InlineKeyboardMarku
                 InlineKeyboardButton(
                     text="📝 Общий fallback-текст",
                     callback_data="settings_price_tags_edit_footer",
+                )
+            ],
+            [InlineKeyboardButton(text="⬅️ Назад к настройкам", callback_data="settings_root")],
+        ]
+    )
+
+
+def get_settings_1c_parser_keyboard(enabled: bool) -> InlineKeyboardMarkup:
+    toggle_label = "🟢 Парсер 1С: включён" if enabled else "🔴 Парсер 1С: выключен"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=toggle_label, callback_data="settings_1c_parser_toggle")],
+            [
+                InlineKeyboardButton(
+                    text="✏️ Изменить нижний блок",
+                    callback_data="settings_1c_parser_edit_footer",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="♻️ Сбросить нижний блок на шаблон",
+                    callback_data="settings_1c_parser_reset_footer",
                 )
             ],
             [InlineKeyboardButton(text="⬅️ Назад к настройкам", callback_data="settings_root")],

@@ -1,7 +1,7 @@
 from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from aiogram.exceptions import TelegramBadRequest
 from html import escape
 from datetime import datetime, timezone
@@ -13,6 +13,7 @@ from app.bot.keyboards.settings_keyboard import (
     get_integration_platform_keyboard,
     get_settings_backup_keyboard,
     get_settings_price_tags_keyboard,
+    get_settings_1c_parser_keyboard,
     get_settings_channels_keyboard,
     get_settings_integrations_keyboard,
     get_settings_avito_market_keyboard,
@@ -73,6 +74,7 @@ class SettingsState(StatesGroup):
     waiting_for_backup_value = State()
     waiting_for_backup_schedule = State()
     waiting_for_price_tag_value = State()
+    waiting_for_1c_footer = State()
     waiting_for_vk_price_link = State()
     waiting_for_vk_price_markers = State()
     waiting_for_vk_price_template = State()
@@ -1143,6 +1145,8 @@ async def cancel_input(callback: CallbackQuery, state: FSMContext):
         await open_backup(callback)
     elif return_callback == "settings_price_tags":
         await open_price_tags(callback)
+    elif return_callback == "settings_1c_parser":
+        await open_1c_parser_settings(callback)
     elif return_callback == "settings_edit_signatures_menu":
         await open_signatures_edit(callback)
     elif return_callback.startswith("settings_platform_"):
@@ -2151,4 +2155,114 @@ async def save_price_tag_value(message: Message, state: FSMContext):
         return
     await state.clear()
     await message.answer("✅ Сохранено.")
+
+
+def _build_1c_parser_text() -> str:
+    svc = get_settings_service()
+    enabled = svc.is_1c_parser_enabled()
+    footer = svc.get_1c_parser_footer().strip()
+    status = "🟢 включён" if enabled else "🔴 выключен"
+    if footer:
+        preview = escape(footer[:600]) + ("…" if len(footer) > 600 else "")
+        footer_block = f"<b>Нижний блок описания:</b>\n<pre>{preview}</pre>"
+    else:
+        footer_block = "<b>Нижний блок описания:</b> <i>пусто (не добавляется)</i>"
+    return (
+        "📋 <b>Парсер ценников 1С</b>\n\n"
+        f"Статус: {status}\n\n"
+        "Когда включён, в шаге «Создать пост» бот автоматически распознаёт "
+        "сырой текст из ценника 1С, предлагает выбрать состояние и позволяет "
+        "сохранять посты в «Черновики» конвейером без фото.\n\n"
+        f"{footer_block}"
+    )
+
+
+async def _refresh_1c_parser_screen(callback: CallbackQuery) -> None:
+    svc = get_settings_service()
+    try:
+        await callback.message.edit_text(
+            _build_1c_parser_text(),
+            reply_markup=get_settings_1c_parser_keyboard(svc.is_1c_parser_enabled()),
+            parse_mode="HTML",
+        )
+    except TelegramBadRequest as e:
+        if "message is not modified" not in str(e).lower():
+            raise
+
+
+@router.callback_query(F.data == "settings_1c_parser")
+async def open_1c_parser_settings(callback: CallbackQuery):
+    await _refresh_1c_parser_screen(callback)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "settings_1c_parser_toggle")
+async def toggle_1c_parser(callback: CallbackQuery):
+    svc = get_settings_service()
+    new_val = not svc.is_1c_parser_enabled()
+    svc.set_1c_parser_enabled(new_val)
+    await _refresh_1c_parser_screen(callback)
+    await callback.answer("Парсер 1С: " + ("включён" if new_val else "выключен"))
+
+
+@router.callback_query(F.data == "settings_1c_parser_edit_footer")
+async def edit_1c_parser_footer(callback: CallbackQuery, state: FSMContext):
+    await state.set_state(SettingsState.waiting_for_1c_footer)
+    await state.update_data(
+        input_return_callback="settings_1c_parser",
+        restore_chat_id=callback.message.chat.id,
+        restore_message_id=callback.message.message_id,
+    )
+    await callback.message.edit_text(
+        "✏️ <b>Нижний блок описания (Парсер 1С)</b>\n\n"
+        "Отправьте новый текст нижнего блока (условия, гарантия, адрес и график работы).\n"
+        "Отправьте <code>-</code> чтобы очистить (нижний блок не будет добавляться).",
+        parse_mode="HTML",
+        reply_markup=get_input_cancel_keyboard("settings_1c_parser"),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "settings_1c_parser_reset_footer")
+async def reset_1c_parser_footer(callback: CallbackQuery):
+    from app.utils.price_tag_1c_parser import DEFAULT_1C_FOOTER
+
+    svc = get_settings_service()
+    svc.set_1c_parser_footer(DEFAULT_1C_FOOTER)
+    await _refresh_1c_parser_screen(callback)
+    await callback.answer("Нижний блок сброшен на стандартный шаблон")
+
+
+@router.message(SettingsState.waiting_for_1c_footer)
+async def save_1c_parser_footer(message: Message, state: FSMContext):
+    data = await state.get_data()
+    raw = (message.text or "").strip()
+    val = "" if raw == "-" else raw
+    svc = get_settings_service()
+    svc.set_1c_parser_footer(val)
+
+    restore_chat = data.get("restore_chat_id")
+    restore_mid = data.get("restore_message_id")
+    await state.clear()
+
+    if restore_chat and restore_mid:
+        try:
+            await message.bot.edit_message_text(
+                chat_id=int(restore_chat),
+                message_id=int(restore_mid),
+                text=_build_1c_parser_text(),
+                reply_markup=get_settings_1c_parser_keyboard(svc.is_1c_parser_enabled()),
+                parse_mode="HTML",
+            )
+        except TelegramBadRequest:
+            pass
+
+    await message.answer(
+        "✅ Нижний блок парсера 1С сохранён.",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="📋 К настройкам парсера 1С", callback_data="settings_1c_parser")]
+            ]
+        ),
+    )
 

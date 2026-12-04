@@ -1,9 +1,11 @@
 from aiogram import Router, F
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import Message, CallbackQuery
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 import aiohttp
+import html
 import logging
 import random
 import time
@@ -14,6 +16,12 @@ from app.bot.keyboards.main_keyboard import (
     get_skip_back_keyboard,
     get_text_only_confirm_keyboard,
     get_create_post_entry_keyboard,
+)
+from app.bot.keyboards.post_1c_keyboard import (
+    format_1c_preview_message,
+    get_1c_edit_text_keyboard,
+    get_1c_preview_keyboard,
+    get_1c_saved_next_keyboard,
 )
 from app.bot.utils.main_menu import build_main_keyboard, show_home
 from app.bot.keyboards.post_avito_keyboard import format_post_creation_text_prompt
@@ -30,6 +38,12 @@ from app.bot.utils.post_success_ui import (
     build_post_ready_text,
     post_media_counts,
 )
+from app.utils.price_tag_1c_parser import (
+    ConditionFlags,
+    looks_like_1c_price_tag,
+    parse_1c_raw_text,
+    render_1c_post,
+)
 
 router = Router()
 logger = logging.getLogger(__name__)
@@ -37,6 +51,8 @@ logger = logging.getLogger(__name__)
 # Define states for post creation
 class PostCreation(StatesGroup):
     waiting_for_text = State()
+    reviewing_1c = State()
+    editing_1c_text = State()
     waiting_for_photos = State()
     selecting_category = State()
     selecting_collection = State()
@@ -279,11 +295,264 @@ async def pc_text_avito_cycle_body(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
+def _current_1c_rendered_text(data: dict) -> str:
+    custom = data.get("pc1c_custom_text")
+    if isinstance(custom, str) and custom.strip():
+        return custom.strip()
+    raw = data.get("raw_1c_text") or ""
+    cond = ConditionFlags.from_dict(data.get("pc1c_conditions"))
+    footer = get_settings_service().get_1c_parser_footer()
+    item = parse_1c_raw_text(raw)
+    return render_1c_post(item, conditions=cond, footer=footer)
+
+
+def _build_1c_preview_payload(data: dict) -> tuple[str, InlineKeyboardMarkup]:
+    service = get_settings_service()
+    avito_enabled = service.is_platform_enabled("avito")
+    sl = clamp_avito_level(data.get("avito_screen_level", 1))
+    bl = clamp_avito_level(data.get("avito_body_level", 1))
+    cond = ConditionFlags.from_dict(data.get("pc1c_conditions"))
+    custom_edited = bool((data.get("pc1c_custom_text") or "").strip())
+    rendered = _current_1c_rendered_text(data)
+    text = format_1c_preview_message(
+        rendered,
+        avito_enabled=avito_enabled,
+        avito_screen_level=sl,
+        avito_body_level=bl,
+        custom_edited=custom_edited,
+    )
+    kb = get_1c_preview_keyboard(
+        cond,
+        avito_enabled=avito_enabled,
+        avito_screen_level=sl,
+        avito_body_level=bl,
+        custom_edited=custom_edited,
+    )
+    return text, kb
+
+
+async def _open_1c_preview(message: Message, state: FSMContext, raw_text: str) -> None:
+    await state.update_data(
+        raw_1c_text=raw_text,
+        pc1c_conditions=ConditionFlags().to_dict(),
+        pc1c_custom_text=None,
+    )
+    await delete_previous_messages(message, state)
+    data = await state.get_data()
+    text, kb = _build_1c_preview_payload(data)
+    preview_msg = await message.reply(text, reply_markup=kb, parse_mode="HTML")
+    await state.update_data(
+        bot_message_ids=[preview_msg.message_id],
+        pc1c_preview_msg_id=preview_msg.message_id,
+    )
+    await state.set_state(PostCreation.reviewing_1c)
+
+
+async def _refresh_1c_preview(callback: CallbackQuery, state: FSMContext) -> None:
+    data = await state.get_data()
+    text, kb = _build_1c_preview_payload(data)
+    try:
+        await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+    except TelegramBadRequest as e:
+        if "message is not modified" not in str(e).lower():
+            raise
+
+
+@router.callback_query(
+    PostCreation.reviewing_1c,
+    F.data.in_(
+        {
+            "pc1c_toggle_excellent",
+            "pc1c_toggle_good",
+            "pc1c_toggle_not_activated",
+            "pc1c_toggle_new_condition",
+        }
+    ),
+)
+async def pc1c_toggle_condition(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    cond_dict = dict(ConditionFlags.from_dict(data.get("pc1c_conditions")).to_dict())
+    key = callback.data.replace("pc1c_toggle_", "")
+    new_val = not cond_dict.get(key, False)
+    cond_dict[key] = new_val
+    # «Отличное» и «Хорошее» переключаются взаимоисключающе в один клик.
+    if key == "excellent" and new_val:
+        cond_dict["good"] = False
+    elif key == "good" and new_val:
+        cond_dict["excellent"] = False
+    await state.update_data(pc1c_conditions=cond_dict, pc1c_custom_text=None)
+    await _refresh_1c_preview(callback, state)
+    await callback.answer()
+
+
+@router.callback_query(PostCreation.reviewing_1c, F.data == "pc1c_avito_cycle_scr")
+async def pc1c_avito_cycle_screen(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    sl = next_screen_level(data.get("avito_screen_level", 1))
+    await state.update_data(avito_screen_level=sl)
+    await _refresh_1c_preview(callback, state)
+    await callback.answer()
+
+
+@router.callback_query(PostCreation.reviewing_1c, F.data == "pc1c_avito_cycle_bod")
+async def pc1c_avito_cycle_body(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    bl = next_body_level(data.get("avito_body_level", 1))
+    await state.update_data(avito_body_level=bl)
+    await _refresh_1c_preview(callback, state)
+    await callback.answer()
+
+
+@router.callback_query(PostCreation.reviewing_1c, F.data == "pc1c_save_draft_next")
+async def pc1c_save_draft_next(callback: CallbackQuery, state: FSMContext):
+    """Сохранить распознанный текст в черновик без фото и сразу ждать следующий ценник 1С."""
+    data = await state.get_data()
+    final_text = _current_1c_rendered_text(data)
+    if not final_text:
+        await callback.answer("❌ Текст поста пуст.", show_alert=True)
+        return
+
+    avito_draft = _avito_draft_from_state(data)
+    await callback.message.edit_text("⏳ Сохраняю черновик…")
+
+    post = await create_post_api(final_text, [], [], avito_draft=avito_draft)
+    if not post:
+        await _refresh_1c_preview(callback, state)
+        await callback.answer("❌ Не удалось сохранить черновик. Попробуйте ещё раз.", show_alert=True)
+        return
+
+    session_count = int(data.get("pc1c_session_saved", 0) or 0) + 1
+    post_name = html.escape(post.get("name") or "Без названия")
+
+    # Сбрасываем временные поля для следующего ценника, но остаёмся в waiting_for_text (конвейер).
+    await state.update_data(
+        raw_1c_text=None,
+        pc1c_conditions=ConditionFlags().to_dict(),
+        pc1c_custom_text=None,
+        pc1c_session_saved=session_count,
+        avito_screen_level=1,
+        avito_body_level=1,
+        photos=[],
+        videos=[],
+        bot_message_ids=[],
+    )
+    await state.set_state(PostCreation.waiting_for_text)
+
+    await callback.message.edit_text(
+        f"✅ <b>Сохранено в черновики (ждёт фото):</b>\n"
+        f"📝 {post_name}\n"
+        f"<i>Добавлено за сессию: {session_count}</i>\n\n"
+        "📋 Отправьте следующий ценник из 1С — я сразу его распознаю.",
+        reply_markup=get_1c_saved_next_keyboard(),
+        parse_mode="HTML",
+    )
+    await callback.answer("Сохранено в черновики")
+
+
+async def _proceed_1c_to_media(callback: CallbackQuery, state: FSMContext, post_text: str) -> None:
+    await state.update_data(
+        text=post_text,
+        photos=[],
+        videos=[],
+        raw_1c_text=None,
+        pc1c_custom_text=None,
+        pc1c_conditions=ConditionFlags().to_dict(),
+    )
+    intro = "Отправь фото и видео для поста."
+    await callback.message.edit_text(
+        _build_initial_media_prompt(intro),
+        reply_markup=_media_step_keyboard([], []),
+    )
+    await state.update_data(
+        bot_message_ids=[callback.message.message_id],
+        status_message_id=callback.message.message_id,
+        media_intro_phrase=intro,
+    )
+    await state.set_state(PostCreation.waiting_for_photos)
+    await callback.answer()
+
+
+@router.callback_query(PostCreation.reviewing_1c, F.data == "pc1c_add_photos_now")
+async def pc1c_add_photos_now(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    final_text = _current_1c_rendered_text(data)
+    await _proceed_1c_to_media(callback, state, final_text)
+
+
+@router.callback_query(PostCreation.reviewing_1c, F.data == "pc1c_use_raw")
+async def pc1c_use_raw(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    raw_text = (data.get("raw_1c_text") or "").strip()
+    if not raw_text:
+        await callback.answer("❌ Исходный текст не найден.", show_alert=True)
+        return
+    await _proceed_1c_to_media(callback, state, raw_text)
+
+
+@router.callback_query(PostCreation.reviewing_1c, F.data == "pc1c_edit_text")
+async def pc1c_edit_text(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    current_text = _current_1c_rendered_text(data)
+    snippet = html.escape(current_text[:3200]) + ("…" if len(current_text) > 3200 else "")
+    await state.set_state(PostCreation.editing_1c_text)
+    await callback.message.edit_text(
+        "✏️ <b>Правка текста перед сохранением</b>\n\n"
+        "Скопируйте, поправьте нужные строки и отправьте исправленный текст ответным сообщением:\n\n"
+        f"<pre>{snippet}</pre>",
+        reply_markup=get_1c_edit_text_keyboard(),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.callback_query(PostCreation.editing_1c_text, F.data == "pc1c_back_preview")
+async def pc1c_back_to_preview(callback: CallbackQuery, state: FSMContext):
+    await state.set_state(PostCreation.reviewing_1c)
+    await _refresh_1c_preview(callback, state)
+    await callback.answer()
+
+
+@router.message(PostCreation.editing_1c_text, F.text)
+async def pc1c_receive_edited_text(message: Message, state: FSMContext):
+    edited = (message.text or "").strip()
+    if not edited:
+        await message.reply("❌ Текст не может быть пустым.")
+        return
+    await state.update_data(pc1c_custom_text=edited)
+    await delete_previous_messages(message, state)
+    data = await state.get_data()
+    text, kb = _build_1c_preview_payload(data)
+    preview_msg = await message.reply(text, reply_markup=kb, parse_mode="HTML")
+    await state.update_data(
+        bot_message_ids=[preview_msg.message_id],
+        pc1c_preview_msg_id=preview_msg.message_id,
+    )
+    await state.set_state(PostCreation.reviewing_1c)
+
+
+@router.message(PostCreation.reviewing_1c, F.text)
+async def pc1c_receive_next_text_while_reviewing(message: Message, state: FSMContext):
+    """Если во время предпросмотра прислали новый ценник 1С — сразу переключаем предпросмотр на него."""
+    if not message.text or not message.text.strip():
+        return
+    if get_settings_service().is_1c_parser_enabled() and looks_like_1c_price_tag(message.text):
+        await _open_1c_preview(message, state, message.text)
+        return
+    await message.reply(
+        "ℹ️ Сначала нажмите «💾 В черновик (+ ещё 1С)» или «📷 Добавить фото сейчас» "
+        "под предпросмотром выше (либо пришлите следующий ценник 1С)."
+    )
+
+
 @router.message(PostCreation.waiting_for_text, F.text)
 async def process_post_text(message: Message, state: FSMContext):
     """Process the post text."""
     if not message.text or len(message.text.strip()) == 0:
         await message.reply("❌ Текст не может быть пустым. Пожалуйста, отправьте текст для поста.")
+        return
+
+    if get_settings_service().is_1c_parser_enabled() and looks_like_1c_price_tag(message.text):
+        await _open_1c_preview(message, state, message.text)
         return
 
     # Save text to state
@@ -468,7 +737,13 @@ async def process_text_with_media(
 async def back_to_text(callback: CallbackQuery, state: FSMContext):
     """Go back to entering text."""
     data = await state.get_data()
-    await state.update_data(photos=[], videos=[])
+    await state.update_data(
+        photos=[],
+        videos=[],
+        raw_1c_text=None,
+        pc1c_custom_text=None,
+        pc1c_conditions=None,
+    )
     service = get_settings_service()
     vk_market_enabled = service.is_vk_market_enabled()
     avito_enabled = service.is_platform_enabled("avito")

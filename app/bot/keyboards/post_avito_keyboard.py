@@ -36,11 +36,26 @@ def format_post_creation_text_prompt(
     body_level: int,
     *,
     avito_enabled: bool = True,
+    parser_1c_enabled: bool | None = None,
 ) -> str:
     """Текст экрана «отправьте текст» с подсказкой по площадкам и блоком Авито."""
+    if parser_1c_enabled is None:
+        try:
+            from app.services.settings_service import get_settings_service
+
+            parser_1c_enabled = get_settings_service().is_1c_parser_enabled()
+        except Exception:
+            parser_1c_enabled = False
+
+    hint_1c = (
+        "\n📋 <i>Парсер 1С включён: можно вставлять сырой текст прямо из ценника 1С.</i>\n"
+        if parser_1c_enabled
+        else ""
+    )
     base = (
         "📝 Отправьте текст для нового поста.\n\n"
-        "После этого вы сможете добавить фотографии и видео.\n\n"
+        "После этого вы сможете добавить фотографии и видео.\n"
+        f"{hint_1c}\n"
         f"{status_hint}"
     )
     if not avito_enabled:

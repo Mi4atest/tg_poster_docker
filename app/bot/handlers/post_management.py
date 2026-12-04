@@ -53,6 +53,7 @@ import psycopg2
 import logging
 from app.services.settings_service import get_settings_service
 from app.bot.utils.button_styles import ikb
+from app.utils.price_tag_1c_parser import draft_has_media, split_drafts_by_media
 
 logger = logging.getLogger(__name__)
 
@@ -207,10 +208,12 @@ async def _init_edit_state(state: FSMContext, post: dict, post_id: str) -> None:
 router = Router()
 
 
-def _post_actions_kb(bot, user_id: int):
+def _post_actions_kb(bot, user_id: int, *, post: dict | None = None):
     """Клавиатура действий с постом с учётом in_archive в user_data."""
     ud = bot.user_data.get(user_id, {}) if hasattr(bot, "user_data") else {}
-    return post_actions_kb_for_user(ud)
+    if post is not None and isinstance(ud, dict):
+        ud["selected_post_needs_media"] = not draft_has_media(post)
+    return post_actions_kb_for_user(ud, post=post)
 
 
 def get_signature_state(bot) -> bool:
@@ -1222,11 +1225,12 @@ async def view_post_callback(callback: CallbackQuery):
         return
 
     user_data["selected_post"] = post_id
+    user_data["selected_post_needs_media"] = not draft_has_media(post)
     response_text, parse_mode = format_post_card_for_user(post, user_data)
 
     await callback.message.edit_text(
         response_text,
-        reply_markup=post_actions_kb_for_user(user_data),
+        reply_markup=post_actions_kb_for_user(user_data, post=post),
         parse_mode=parse_mode,
     )
 
@@ -1266,11 +1270,12 @@ async def process_post_selection(message: Message, state: FSMContext):
         return
 
     user_data["selected_post"] = post_id
+    user_data["selected_post_needs_media"] = not draft_has_media(post)
     response_text, parse_mode = format_post_card_for_user(post, user_data)
 
     await message.reply(
         response_text,
-        reply_markup=_post_actions_kb(message.bot, message.from_user.id),
+        reply_markup=_post_actions_kb(message.bot, message.from_user.id, post=post),
         parse_mode=parse_mode,
     )
 
@@ -1826,8 +1831,9 @@ async def back_to_post(callback: CallbackQuery):
         await callback.message.answer("❌ Пост не найден.")
         return
 
+    user_data["selected_post_needs_media"] = not draft_has_media(post)
     response_text, parse_mode = format_post_card_for_user(post, user_data)
-    kb = post_actions_kb_for_user(user_data)
+    kb = post_actions_kb_for_user(user_data, post=post)
 
     # Фото/видео-превью: у сообщения нет text, edit_text недоступен
     if callback.message.photo or callback.message.video or not callback.message.text:
@@ -2798,6 +2804,30 @@ async def process_search_query(message: Message, state: FSMContext):
     )
 
 
+@router.callback_query(F.data == "quick_add_media")
+async def quick_add_media_to_draft(callback: CallbackQuery, state: FSMContext):
+    """Быстро открыть загрузку фото/видео для черновика без медиа."""
+    post_id = callback.bot.user_data.get(callback.from_user.id, {}).get("selected_post")
+    if not post_id:
+        await callback.answer("❌ Пост не выбран.", show_alert=True)
+        return
+
+    post = await get_post_api(post_id)
+    if not post:
+        await callback.answer("❌ Пост не найден.", show_alert=True)
+        return
+
+    _set_edit_mode(callback.bot, callback.from_user.id, True)
+    await _init_edit_state(state, post, post_id)
+    await state.set_state(PostEdit.panel)
+    await show_edit_panel(
+        callback,
+        state,
+        media_hint="📷 Отправьте фото или видео альбомом в этот чат, затем нажмите «💾 Сохранить».",
+    )
+    await callback.answer()
+
+
 @router.callback_query(F.data == "edit")
 async def edit_post(callback: CallbackQuery, state: FSMContext):
     """Open the editing panel for the selected post."""
@@ -2871,7 +2901,7 @@ async def edit_cancel(callback: CallbackQuery, state: FSMContext):
         body, parse_mode = format_post_card_for_user(post, user_data)
         await callback.message.edit_text(
             body,
-            reply_markup=_post_actions_kb(callback.bot, callback.from_user.id),
+            reply_markup=_post_actions_kb(callback.bot, callback.from_user.id, post=post),
             parse_mode=parse_mode,
         )
     await callback.answer()
@@ -2907,7 +2937,7 @@ async def edit_save(callback: CallbackQuery, state: FSMContext):
             await callback.message.edit_text(
                 body,
                 parse_mode=parse_mode,
-                reply_markup=_post_actions_kb(callback.bot, callback.from_user.id),
+                reply_markup=_post_actions_kb(callback.bot, callback.from_user.id, post=updated_post),
             )
         else:
             await callback.message.edit_text(
@@ -3055,16 +3085,20 @@ async def edit_clear_videos(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data == "publish_all_pending")
 async def publish_all_pending_posts(callback: CallbackQuery):
-    """Show confirmation for adding all drafts to queue."""
+    """Show confirmation for adding all ready drafts (with media) to queue."""
     current_drafts = await get_pending_posts_api()
 
     if not current_drafts:
         await callback.answer("❌ Нет черновиков для публикации.", show_alert=True)
         return
 
-    pending_post_ids = [post.get("id") for post in current_drafts if post.get("id")]
+    ready_drafts, awaiting_media = split_drafts_by_media(current_drafts)
+    pending_post_ids = [post.get("id") for post in ready_drafts if post.get("id")]
     if not pending_post_ids:
-        await callback.answer("❌ Нет черновиков для публикации.", show_alert=True)
+        await callback.answer(
+            "⚠️ Нет готовых черновиков с фото/видео. Сначала добавьте медиа к черновикам.",
+            show_alert=True,
+        )
         return
 
     if not hasattr(callback.bot, "user_data"):
@@ -3078,10 +3112,16 @@ async def publish_all_pending_posts(callback: CallbackQuery):
     post_word = "пост" if count % 10 == 1 and count % 100 != 11 else (
         "поста" if count % 10 in (2, 3, 4) and count % 100 not in (12, 13, 14) else "постов"
     )
+    skipped_note = (
+        f"\n\n⚠️ Черновиков без фото/видео пропущено: {len(awaiting_media)}."
+        if awaiting_media
+        else ""
+    )
     await safe_edit_message(
         callback.message,
         f"📤 Добавить {count} {post_word} в очередь?\n\n"
-        "Интервалы публикации — в «Настройки → Публикация и интервалы».",
+        "Интервалы публикации — в «Настройки → Публикация и интервалы»."
+        f"{skipped_note}",
         reply_markup=get_publish_all_pending_confirmation_keyboard(),
     )
     await callback.answer()
@@ -3091,18 +3131,22 @@ async def publish_all_pending_posts(callback: CallbackQuery):
 
 @router.callback_query(F.data == "confirm_publish_all_pending")
 async def confirm_publish_all_pending(callback: CallbackQuery):
-    """Add all drafts to queue."""
+    """Add all ready drafts (with media) to queue."""
+    current_drafts = await get_pending_posts_api()
+    ready_drafts, _ = split_drafts_by_media(current_drafts or [])
+    ready_id_set = {post.get("id") for post in ready_drafts if post.get("id")}
+
     user_data = callback.bot.user_data.get(callback.from_user.id, {})
-    pending_post_ids = user_data.get("pending_post_ids", [])
+    saved_ids = user_data.get("pending_post_ids", [])
+    pending_post_ids = [pid for pid in saved_ids if pid in ready_id_set]
+    if not pending_post_ids:
+        pending_post_ids = [post.get("id") for post in ready_drafts if post.get("id")]
 
     if not pending_post_ids:
-        current_drafts = await get_pending_posts_api()
-        pending_post_ids = [
-            post.get("id") for post in current_drafts if post.get("id")
-        ]
-
-    if not pending_post_ids:
-        await callback.answer("❌ Нет черновиков для публикации.", show_alert=True)
+        await callback.answer(
+            "⚠️ Нет готовых черновиков с фото/видео для публикации.",
+            show_alert=True,
+        )
         return
 
     from app.bot.handlers.scheduler import get_orchestrator
@@ -3200,14 +3244,27 @@ async def show_pending_posts(message: Message):
                     message.bot.user_data[message.from_user.id]["pending_post_ids"] = []
             return
 
+        ready_drafts, awaiting_media = split_drafts_by_media(posts)
+
         max_text_len = 3900
-        response_text = "📝 Черновики:\n\n"
+        if awaiting_media:
+            response_text = (
+                f"📝 Черновики (готовых: {len(ready_drafts)} · ждут фото: {len(awaiting_media)} 📷⏳)\n\n"
+            )
+        else:
+            response_text = "📝 Черновики:\n\n"
         response_text += "⚙️ Настройки подписей и интервалов — в разделе «Настройки».\n\n"
         shown_posts_count = 0
 
         buttons = []
 
-        buttons.append([ikb("📤 Добавить все черновики в очередь", "publish_all_pending")])
+        if ready_drafts:
+            queue_btn_label = (
+                f"📤 Добавить готовые в очередь ({len(ready_drafts)})"
+                if awaiting_media
+                else "📤 Добавить все черновики в очередь"
+            )
+            buttons.append([ikb(queue_btn_label, "publish_all_pending")])
 
         # Add buttons for each post
         for i, post in enumerate(posts, 1):
@@ -3225,8 +3282,18 @@ async def show_pending_posts(message: Message):
             videos = post.get("videos") or [] if post else []
             photo_count = len(photos) if isinstance(photos, list) else 0
             video_count = len(videos) if isinstance(videos, list) else 0
-            
-            post_text_block = f"{i}. {post_name}\n" + f"   Медиа: {photo_count}📷 {video_count}📹\n\n"
+            needs_media = photo_count == 0 and video_count == 0
+
+            if needs_media:
+                post_text_block = (
+                    f"{i}. 📷⏳ {post_name}\n"
+                    "   ⚠️ Ждёт фото/видео (откройте, чтобы добавить)\n\n"
+                )
+                btn_text = f"{i}. 📷⏳ {post_name}"
+            else:
+                post_text_block = f"{i}. {post_name}\n" + f"   Медиа: {photo_count}📷 {video_count}📹\n\n"
+                btn_text = f"{i}. {post_name}"
+
             if len(response_text) + len(post_text_block) > max_text_len:
                 break
             response_text += post_text_block
@@ -3234,7 +3301,7 @@ async def show_pending_posts(message: Message):
             
             # Add button for this post
             buttons.append([InlineKeyboardButton(
-                text=f"{i}. {post_name}",
+                text=btn_text,
                 callback_data=f"view_post_{post_id}"
             )])
 
@@ -3260,8 +3327,8 @@ async def show_pending_posts(message: Message):
                     if post.get("id"):
                         user_data[f"post_{i}"] = post.get("id")
                 
-                # Сохраняем список ID черновиков для массовой публикации
-                pending_post_ids = [post.get("id") for post in posts if post.get("id")]
+                # Сохраняем список ID готовых черновиков (с медиа) для массовой публикации
+                pending_post_ids = [post.get("id") for post in ready_drafts if post.get("id")]
                 user_data["pending_post_ids"] = pending_post_ids
 
                 print(f"Saved {len(pending_post_ids)} draft post IDs: {pending_post_ids}")

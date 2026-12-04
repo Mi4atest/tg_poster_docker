@@ -6,6 +6,7 @@ from typing import Any, Dict, Optional
 from app.api.models.post import AppSettings
 from app.config import settings as env_settings
 from app.db.database import SessionLocal
+from app.utils.price_tag_1c_parser import DEFAULT_1C_FOOTER
 from app.utils.security import decrypt_secret, encrypt_secret
 
 logger = logging.getLogger(__name__)
@@ -147,6 +148,10 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
             "Товар бывший в употреблении, оригинал, комплект полный, "
             "не активирован, без RuStore, гарантия 14 дней"
         ),
+    },
+    "parser_1c": {
+        "enabled": False,
+        "footer_text": DEFAULT_1C_FOOTER,
     },
     "integrations": {
         "vk_group_id": str(getattr(env_settings, "VK_GROUP_ID", "") or ""),
@@ -881,6 +886,30 @@ class SettingsService:
         except (TypeError, ValueError):
             v = 5
         return v if v in (5, 10) else 5
+
+    def get_1c_parser_settings(self) -> Dict[str, Any]:
+        raw = self.get_all().get("parser_1c")
+        defaults = DEFAULT_SETTINGS["parser_1c"]
+        if not isinstance(raw, dict):
+            return dict(defaults)
+        merged = dict(defaults)
+        merged.update(raw)
+        return merged
+
+    def is_1c_parser_enabled(self) -> bool:
+        return bool(self.get_1c_parser_settings().get("enabled", False))
+
+    def set_1c_parser_enabled(self, enabled: bool) -> None:
+        self.update({"parser_1c": {"enabled": bool(enabled)}})
+
+    def get_1c_parser_footer(self) -> str:
+        val = self.get_1c_parser_settings().get("footer_text")
+        if val is None:
+            return DEFAULT_1C_FOOTER
+        return str(val)
+
+    def set_1c_parser_footer(self, footer_text: str) -> None:
+        self.update({"parser_1c": {"footer_text": str(footer_text or "")}})
 
     def get_publication_status_lines(self) -> list[str]:
         data = self.get_all()

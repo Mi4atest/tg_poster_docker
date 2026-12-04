@@ -29,7 +29,16 @@ async def create_post_callback(callback: CallbackQuery, state: FSMContext):
     service = get_settings_service()
     vk_market_enabled = service.is_vk_market_enabled()
     avito_enabled = service.is_platform_enabled("avito")
-    await state.update_data(avito_screen_level=1, avito_body_level=1, photos=[], videos=[])
+    await state.update_data(
+        avito_screen_level=1,
+        avito_body_level=1,
+        photos=[],
+        videos=[],
+        raw_1c_text=None,
+        pc1c_custom_text=None,
+        pc1c_conditions=None,
+        pc1c_session_saved=0,
+    )
     keyboard = get_create_post_entry_keyboard(
         vk_market_enabled,
         avito_enabled=avito_enabled,

@@ -117,12 +117,18 @@ def get_create_post_entry_keyboard(
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def get_post_actions_keyboard(from_archive=False, from_search=False) -> InlineKeyboardMarkup:
+def get_post_actions_keyboard(
+    from_archive=False,
+    from_search=False,
+    *,
+    needs_media: bool = False,
+) -> InlineKeyboardMarkup:
     """Create the keyboard for post actions.
 
     Args:
         from_archive: Whether the post is being viewed from the archive
         from_search: Whether the post was opened from archive search results
+        needs_media: Whether the draft has no photos/videos yet
     """
     if from_search:
         back_label, back_cb = "⬅️ Назад к поиску", "back_to_archive"
@@ -131,7 +137,11 @@ def get_post_actions_keyboard(from_archive=False, from_search=False) -> InlineKe
     else:
         back_label, back_cb = "⬅️ Назад к черновикам", "back_to_posts"
 
-    buttons = [
+    buttons = []
+    if needs_media and not from_archive and not from_search:
+        buttons.append([ikb("📷 Добавить фото / видео", "quick_add_media")])
+
+    buttons.extend([
         [
             ikb("📤 Отправить везде", "publish_all"),
             ikb("📅 Запланировать", "schedule_selected_post"),
@@ -152,18 +162,34 @@ def get_post_actions_keyboard(from_archive=False, from_search=False) -> InlineKe
             ikb("🗑 Удалить пост", "delete"),
         ],
         [ikb(back_label, back_cb)],
-    ]
+    ])
 
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
-def post_actions_kb_for_user(user_data: dict | None = None) -> InlineKeyboardMarkup:
+def post_actions_kb_for_user(
+    user_data: dict | None = None,
+    *,
+    post: dict | None = None,
+) -> InlineKeyboardMarkup:
     """Клавиатура действий с постом с учётом контекста (поиск / архив / черновики)."""
     ud = user_data or {}
     archive_state = ud.get("archive_state") or {}
     from_search = bool(ud.get("from_post_search"))
     from_archive = bool(ud.get("in_archive") or archive_state.get("year") is not None)
-    return get_post_actions_keyboard(from_archive=from_archive, from_search=from_search)
+    if post is not None:
+        photos = post.get("photos") or []
+        videos = post.get("videos") or []
+        needs_media = not (
+            (isinstance(photos, list) and photos) or (isinstance(videos, list) and videos)
+        )
+    else:
+        needs_media = bool(ud.get("selected_post_needs_media"))
+    return get_post_actions_keyboard(
+        from_archive=from_archive,
+        from_search=from_search,
+        needs_media=needs_media,
+    )
 
 def get_media_management_keyboard() -> InlineKeyboardMarkup:
     """Create a keyboard for managing photos and videos."""

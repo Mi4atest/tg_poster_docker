@@ -183,6 +183,9 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         "avito_market_proxy_change_url": "",
         "avito_market_watchlist_enabled": True,
         "avito_market_watchlist_pause_until": "",
+        # Формула выкупа: целевая маржа % и минимальный зазор в рублях.
+        "avito_buyback_margin_pct": 13,
+        "avito_buyback_min_margin_rub": 3000,
         # Кабинет Авито: порог алерта CPA-баланса и синхронизация остатков новых.
         "avito_low_balance_rub": 1000,
         "avito_low_balance_days": 3,
@@ -757,6 +760,22 @@ class SettingsService:
         if not bool(integ.get("avito_market_enabled", True)):
             return False
         return bool(integ.get("avito_market_watchlist_enabled", True))
+
+    def get_avito_buyback_margin_pct(self) -> int:
+        raw = self.get_all().get("integrations", {}).get("avito_buyback_margin_pct", 13)
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            return 13
+        return max(5, min(35, value))
+
+    def get_avito_buyback_min_margin_rub(self) -> int:
+        raw = self.get_all().get("integrations", {}).get("avito_buyback_min_margin_rub", 3000)
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            return 3000
+        return max(1000, min(30_000, value))
 
     def get_avito_market_watchlist_pause_until(self) -> Optional[datetime]:
         raw = str(

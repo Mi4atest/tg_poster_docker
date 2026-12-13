@@ -38,6 +38,7 @@ from app.bot.utils.market_daily_formatter import (
 from app.db.avito_market_watchlist_queries import ShopPriceRange, get_used_shop_price_range
 from app.db.avito_market_queries import list_market_daily
 from app.db.database import run_db
+from app.db.used_market_stats_queries import get_used_market_context
 from app.integrations.avito.market_search import MarketListing, compact_condition_label
 from app.services.iphone_market_price_service import (
     MarketPriceEstimate,
@@ -47,6 +48,13 @@ from app.services.iphone_market_price_service import (
 )
 from app.services.settings_service import get_settings_service
 from app.integrations.avito.debug_agent_log import agent_dbg
+from app.utils.buyback_estimator import (
+    BuybackVerdict,
+    UsedSalesSummary,
+    UsedStockSummary,
+    estimate_buyback,
+    format_buyback_header_html,
+)
 from app.utils.iphone_market_query import (
     IphoneMarketQuery,
     MarketQueryError,
@@ -61,6 +69,7 @@ from app.utils.market_daily import (
     MARKET_DAILY_DAYS,
     aggregate_market_points,
     normalize_chart_period,
+    summarize_market_trend,
 )
 from app.utils.price_stats import PriceSummary
 
@@ -492,6 +501,51 @@ async def load_market_daily_points(
         return []
 
 
+async def load_buyback_context(
+    query: IphoneMarketQuery,
+    *,
+    market_median_rub: int | None = None,
+    daily_points: list | None = None,
+) -> tuple[BuybackVerdict | None, UsedSalesSummary, UsedStockSummary]:
+    """Продажи/наличие + вердикт выкупа; сбой БД не ломает отчёт Avito."""
+    sales = UsedSalesSummary()
+    stock = UsedStockSummary()
+    try:
+        payload = await run_db(get_used_market_context, query.model, query.memory_gb)
+        sales = payload.get("sales") or UsedSalesSummary()
+        stock = payload.get("stock") or UsedStockSummary()
+    except Exception:
+        logger.exception("Failed to load used market context for buyback")
+
+    trend_pct: float | None = None
+    trend = summarize_market_trend(daily_points or [])
+    if (
+        trend is not None
+        and trend.quoted_days >= 2
+        and trend.delta_window_pct is not None
+    ):
+        trend_pct = float(trend.delta_window_pct)
+
+    try:
+        settings = get_settings_service()
+        margin_pct = settings.get_avito_buyback_margin_pct()
+        min_margin_rub = settings.get_avito_buyback_min_margin_rub()
+    except Exception:
+        margin_pct = 13
+        min_margin_rub = 3000
+
+    verdict = estimate_buyback(
+        market_median_rub=market_median_rub,
+        market_trend_pct=trend_pct,
+        sales=sales,
+        stock=stock,
+        margin_pct=margin_pct,
+        min_margin_rub=min_margin_rub,
+    )
+    return verdict, sales, stock
+
+
+
 def _short_model_name(display_name: str) -> str:
     name = display_name.strip()
     compact = _IPHONE_TITLE_PREFIX.sub("", name, count=1).strip(" ,")
@@ -672,12 +726,31 @@ def format_market_estimate(
     shop_range: ShopPriceRange | None = None,
     daily_points: list | None = None,
     *,
+    buyback_verdict: BuybackVerdict | None = None,
+    sales_summary: UsedSalesSummary | None = None,
+    stock_summary: UsedStockSummary | None = None,
     include_listings: bool = True,
 ) -> str:
     lines = [
         f"📊 <b>{html.escape(estimate.query.display_name)}, б/у</b>",
         f"🗺 {html.escape(estimate.region)}",
     ]
+    sales_summary = sales_summary or UsedSalesSummary()
+    stock_summary = stock_summary or UsedStockSummary()
+    if buyback_verdict is not None:
+        lines.extend(
+            [
+                "",
+                format_buyback_header_html(
+                    buyback_verdict,
+                    sales_summary,
+                    stock_summary,
+                ),
+            ]
+        )
+    # Наличие уже в шапке выкупа — отдельную строку «В магазине» не дублируем.
+    show_shop_line = shop_range is not None and buyback_verdict is None
+
     rejected = max(0, estimate.total_count - estimate.used_count)
     collapsed_dups = sum(
         1 for item in estimate.listings if item.rejection_reason == "duplicate_price"
@@ -691,7 +764,7 @@ def format_market_estimate(
                 f"{title}: <b>{_rub(estimate.summary.q25_rub)}–{_rub(estimate.summary.q75_rub)}</b>",
             ]
         )
-        if shop_range:
+        if show_shop_line and shop_range:
             lines.append(
                 _shop_range_line(
                     shop_range,
@@ -744,7 +817,7 @@ def format_market_estimate(
                 lines.append(_seller_line("Магазины", estimate.business_summary))
     else:
         lines.append("")
-        if shop_range:
+        if show_shop_line and shop_range:
             lines.append(_shop_range_line(shop_range))
         lines.extend(
             [
@@ -793,6 +866,32 @@ def format_market_estimate(
         text += _listings_block(estimate, max_entities=remain)
     text += "\n\nМожно отправить следующий запрос или открыть последние отчёты."
     return text
+
+
+async def _format_estimate_with_buyback(
+    estimate: MarketPriceEstimate,
+    *,
+    include_listings: bool = True,
+) -> str:
+    """Отчёт Avito + вердикт выкупа/продажи/наличия."""
+    daily_points = await load_market_daily_points(estimate.query)
+    shop_range = await load_shop_price_range(estimate.query)
+    market_median = estimate.summary.median_rub if estimate.summary else None
+    verdict, sales, stock = await load_buyback_context(
+        estimate.query,
+        market_median_rub=market_median,
+        daily_points=daily_points,
+    )
+    return format_market_estimate(
+        estimate,
+        shop_range=shop_range,
+        daily_points=daily_points,
+        buyback_verdict=verdict,
+        sales_summary=sales,
+        stock_summary=stock,
+        include_listings=include_listings,
+    )
+
 
 
 async def _intro_text() -> str:
@@ -969,11 +1068,7 @@ async def avito_market_open(callback: CallbackQuery, state: FSMContext):
         logger.exception("Failed to open cached market report")
         await callback.answer("Не удалось открыть отчёт", show_alert=True)
         return
-    text = format_market_estimate(
-        estimate,
-        shop_range=await load_shop_price_range(estimate.query),
-        daily_points=await load_market_daily_points(estimate.query),
-    )
+    text = await _format_estimate_with_buyback(estimate)
     markup = _result_keyboard(
         history_page=history_page,
         snapshot_id=estimate.snapshot_id or snapshot_id,
@@ -997,10 +1092,8 @@ async def avito_market_open(callback: CallbackQuery, state: FSMContext):
         if isinstance(exc, TelegramBadRequest) and (
             "ENTITIES_TOO_LONG" in lowered or "MESSAGE_TOO_LONG" in lowered
         ):
-            fallback = format_market_estimate(
+            fallback = await _format_estimate_with_buyback(
                 estimate,
-                shop_range=await load_shop_price_range(estimate.query),
-                daily_points=await load_market_daily_points(estimate.query),
                 include_listings=False,
             )
             try:
@@ -1056,11 +1149,7 @@ async def avito_market_query(message: Message, state: FSMContext):
         avito_last_snapshot_id=estimate.snapshot_id,
     )
     await message.answer(
-        format_market_estimate(
-            estimate,
-            shop_range=await load_shop_price_range(query),
-            daily_points=await load_market_daily_points(query),
-        ),
+        await _format_estimate_with_buyback(estimate),
         parse_mode=ParseMode.HTML,
         reply_markup=_result_keyboard(
             offer_watchlist=True,

@@ -24,6 +24,12 @@ from app.bot.utils.used_list_avito import (
 )
 from app.db import avito_market_queries as qmod
 from app.services.iphone_market_price_service import MarketPriceEstimate
+from app.utils.buyback_estimator import (
+    BuybackVerdict,
+    UsedSalesSummary,
+    UsedStockSummary,
+    estimate_buyback,
+)
 from app.utils.iphone_market_query import parse_iphone_market_query
 from app.utils.market_daily import QUALITY_OK
 from app.utils.price_stats import PriceSummary
@@ -38,7 +44,18 @@ def _make_quote(
     q75_rub: int = 47_490,
     trend_pct: int | None = -12,
     trend_delta_rub: int | None = -6_000,
+    with_buyback: bool = False,
 ) -> AvitoConfigQuote:
+    sales = UsedSalesSummary(sold_count=3, median_sale_rub=43_000, median_days=7)
+    stock = UsedStockSummary(count=1, min_rub=45_000, max_rub=45_000, median_rub=45_000)
+    verdict = None
+    if with_buyback:
+        verdict = estimate_buyback(
+            market_median_rub=median_rub,
+            market_trend_pct=float(trend_pct) if trend_pct is not None else None,
+            sales=sales,
+            stock=stock,
+        )
     return AvitoConfigQuote(
         model=model,
         memory_gb=memory_gb,
@@ -49,6 +66,9 @@ def _make_quote(
         as_of=datetime(2026, 11, 27, 9, 32, tzinfo=timezone.utc),
         trend_pct=trend_pct,
         trend_delta_rub=trend_delta_rub,
+        buyback_verdict=verdict,
+        sales_summary=sales if with_buyback else None,
+        stock_summary=stock if with_buyback else None,
     )
 
 
@@ -107,6 +127,27 @@ def test_model_block_and_rich_product_card_hint():
     assert "256 ГБ: <b>44 000 ₽</b> (43к–47.5к) · 📉 −12% · 27.11" in block
     assert "512 ГБ: <b>52 000 ₽</b> (49к–55к) · ➡️ 0% · 27.11" in block
 
+    with_buyback = [
+        _make_quote(
+            "iPhone 15 Pro Max",
+            256,
+            2,
+            44_000,
+            42_990,
+            47_490,
+            -12,
+            -6_000,
+            with_buyback=True,
+        )
+    ]
+    block_bb = format_model_avito_block_html(with_buyback)
+    assert "Выкуп до" in block_bb
+    assert "прод./60д" in block_bb
+    assert "Avito" in block_bb
+
+    series_bb = format_series_avito_block_html(with_buyback)
+    assert "выкуп до" in series_bb
+
     snapshot = {
         "id": 77,
         "median_rub": 44_000,
@@ -123,6 +164,27 @@ def test_model_block_and_rich_product_card_hint():
 
     in_market = format_product_avito_hint_rich(snapshot, daily_points=[], product_price_raw="44 500₽")
     assert "в рынке" in in_market
+
+    verdict = BuybackVerdict(
+        buyback_max_rub=38_000,
+        expected_sale_rub=44_000,
+        signal="yellow",
+        signal_reason="средняя ликвидность",
+        margin_pct_applied=13,
+        margin_rub_applied=5720,
+        source="avito",
+    )
+    hint_bb = format_product_avito_hint_rich(
+        snapshot,
+        daily_points=daily,
+        product_price_raw="54 500₽",
+        buyback_verdict=verdict,
+        sales_summary=UsedSalesSummary(sold_count=2, median_sale_rub=43_000, median_days=8),
+        stock_summary=UsedStockSummary(count=1, min_rub=45_000, max_rub=45_000),
+    )
+    assert "📊 Avito:" in hint_bb
+    assert "Выкуп до" in hint_bb
+    assert "прод./60д" in hint_bb
 
 
 def test_model_products_keyboard_avito_rows():
@@ -141,6 +203,15 @@ def test_model_products_keyboard_avito_rows():
     pairs_one = [(b.text, b.callback_data) for row in kb_one.inline_keyboard for b in row]
     assert ("📊 Отчёт 256ГБ", "avito_market_open:77:u") in pairs_one
     assert ("📈 График 256ГБ", "avito_market_chart:77:30d") in pairs_one
+
+    kb_zero = get_iphone_model_products_keyboard(
+        products,
+        "iPhone 15 Pro Max",
+        version="15",
+        avito_quotes=[_make_quote(memory_gb=256, snapshot_id=0)],
+    )
+    cbs_zero = [b.callback_data for row in kb_zero.inline_keyboard for b in row]
+    assert not any((cb or "").startswith("avito_market_") for cb in cbs_zero)
 
     kb_two = get_iphone_model_products_keyboard(
         products,
@@ -257,6 +328,11 @@ def test_avito_market_open_from_used_catalog_preserves_state_and_back_target(mon
     monkeypatch.setattr(market_handler, "get_iphone_market_price_service", lambda: fake_service)
     monkeypatch.setattr(market_handler, "load_shop_price_range", AsyncMock(return_value=None))
     monkeypatch.setattr(market_handler, "load_market_daily_points", AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        market_handler,
+        "load_buyback_context",
+        AsyncMock(return_value=(None, UsedSalesSummary(), UsedStockSummary())),
+    )
 
     # 1. Из карточки товара (p:42)
     state_p = SimpleNamespace(

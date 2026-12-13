@@ -663,7 +663,11 @@ def get_iphone_model_products_keyboard(
         buttons.append(nav_buttons)
 
     # Быстрый доступ к отчёту и графику Avito по объёмам памяти модели
-    quotes = list(avito_quotes or [])
+    quotes = [
+        q
+        for q in list(avito_quotes or [])
+        if getattr(q, "snapshot_id", None) and int(getattr(q, "snapshot_id")) > 0
+    ]
     if len(quotes) == 1:
         q = quotes[0]
         buttons.append([

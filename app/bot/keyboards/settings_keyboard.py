@@ -440,16 +440,34 @@ def get_settings_avito_market_keyboard(
     enabled: bool = True,
     use_spfa: bool = True,
     watchlist_enabled: bool = True,
+    buyback_margin_pct: int = 13,
+    buyback_min_margin_rub: int = 3000,
 ) -> InlineKeyboardMarkup:
     enabled_label = "Оценка рынка: вкл" if enabled else "Оценка рынка: выкл"
     spfa_label = "SPFA cookies: вкл" if use_spfa else "SPFA cookies: выкл"
     watchlist_label = (
         "Автообновление списка: вкл" if watchlist_enabled else "Автообновление списка: выкл"
     )
+    margin_label = f"Маржа выкупа: {int(buyback_margin_pct)}%"
+    min_margin_label = (
+        f"Мин. наценка: {int(buyback_min_margin_rub):,}".replace(",", " ") + " ₽"
+    )
     buttons = [
         [InlineKeyboardButton(text=enabled_label, callback_data="settings_avito_market_toggle_enabled")],
         [InlineKeyboardButton(text=spfa_label, callback_data="settings_avito_market_toggle_spfa")],
         [InlineKeyboardButton(text=watchlist_label, callback_data="settings_avito_market_toggle_watchlist")],
+        [
+            InlineKeyboardButton(
+                text=margin_label,
+                callback_data="settings_edit_integration_avito_buyback_margin_pct",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text=min_margin_label,
+                callback_data="settings_edit_integration_avito_buyback_min_margin_rub",
+            )
+        ],
         [InlineKeyboardButton(text="SPFA API ключ", callback_data="settings_edit_integration_spfa_api_key")],
         [
             InlineKeyboardButton(

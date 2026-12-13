@@ -530,38 +530,59 @@ def format_avito_market_hint_html(snapshot: Optional[dict]) -> str:
 
 
 async def load_avito_quotes_for_used_products(products: list[dict]) -> list:
-    """Батч-загрузка сводок рынка Avito для списка б/у-товаров (без запроса к Avito)."""
+    """Батч-загрузка сводок рынка Avito + вердикта выкупа для списка б/у."""
     from app.bot.utils.used_list_avito import (
         build_avito_config_quotes,
         extract_used_configs_from_products,
     )
     from app.db.avito_market_queries import get_market_summaries_for_configs
     from app.db.database import run_db
+    from app.db.used_market_stats_queries import get_used_market_contexts_for_configs
     from app.services.settings_service import get_settings_service
 
     try:
-        if not get_settings_service().is_avito_market_enabled():
+        service = get_settings_service()
+        if not service.is_avito_market_enabled():
             return []
         configs = extract_used_configs_from_products(products)
         if not configs:
             return []
         raw = await run_db(get_market_summaries_for_configs, configs)
-        return build_avito_config_quotes(configs, raw)
+        try:
+            contexts = await run_db(get_used_market_contexts_for_configs, configs)
+        except Exception:
+            logger.exception("Failed to load used market contexts for Avito quotes")
+            contexts = {}
+        return build_avito_config_quotes(
+            configs,
+            raw,
+            market_contexts=contexts,
+            margin_pct=service.get_avito_buyback_margin_pct(),
+            min_margin_rub=service.get_avito_buyback_min_margin_rub(),
+        )
     except Exception:
         logger.exception("Failed to load Avito quotes for used products list")
         return []
 
 
 async def load_avito_market_card_context(product: dict) -> tuple[str, Optional[int]]:
-    """Справка и snapshot_id из кэша Avito для карточки б/у-товара; живой запрос не делается."""
+    """Справка Avito + вердикт выкупа для карточки б/у; живой запрос не делается."""
     from app.bot.utils.used_list_avito import format_product_avito_hint_rich
     from app.db.avito_market_queries import get_market_summaries_for_configs
     from app.db.avito_market_watchlist_queries import used_catalog_config
     from app.db.database import run_db
+    from app.db.used_market_stats_queries import get_used_market_context
     from app.services.settings_service import get_settings_service
+    from app.utils.buyback_estimator import (
+        UsedSalesSummary,
+        UsedStockSummary,
+        estimate_buyback,
+    )
+    from app.utils.market_daily import summarize_market_trend
 
     try:
-        if not get_settings_service().is_avito_market_enabled():
+        service = get_settings_service()
+        if not service.is_avito_market_enabled():
             return "", None
         matched = used_catalog_config(
             product.get("name") or "",
@@ -569,16 +590,56 @@ async def load_avito_market_card_context(product: dict) -> tuple[str, Optional[i
         )
         if not matched:
             return "", None
+
+        snapshot = None
+        daily_points: list = []
         raw = await run_db(get_market_summaries_for_configs, [matched])
         payload = raw.get(matched)
-        if not payload:
-            return "", None
-        snapshot = payload.get("snapshot")
-        daily_points = payload.get("daily_points") or []
+        if payload:
+            snapshot = payload.get("snapshot")
+            daily_points = payload.get("daily_points") or []
+
+        sales = UsedSalesSummary()
+        stock = UsedStockSummary()
+        try:
+            ctx = await run_db(get_used_market_context, matched[0], matched[1])
+            sales = ctx.get("sales") or UsedSalesSummary()
+            stock = ctx.get("stock") or UsedStockSummary()
+        except Exception:
+            logger.exception("Failed to load buyback context for product card")
+
+        median_rub = None
+        if isinstance(snapshot, dict) and snapshot.get("median_rub") is not None:
+            try:
+                median_rub = int(snapshot["median_rub"])
+            except (TypeError, ValueError):
+                median_rub = None
+
+        trend_pct = None
+        trend = summarize_market_trend(daily_points)
+        if (
+            trend is not None
+            and trend.quoted_days >= 2
+            and trend.delta_window_pct is not None
+        ):
+            trend_pct = float(trend.delta_window_pct)
+
+        verdict = estimate_buyback(
+            market_median_rub=median_rub,
+            market_trend_pct=trend_pct,
+            sales=sales,
+            stock=stock,
+            margin_pct=service.get_avito_buyback_margin_pct(),
+            min_margin_rub=service.get_avito_buyback_min_margin_rub(),
+        )
+
         hint = format_product_avito_hint_rich(
-            snapshot,
+            snapshot if isinstance(snapshot, dict) else None,
             daily_points=daily_points,
             product_price_raw=product.get("price"),
+            buyback_verdict=verdict,
+            sales_summary=sales,
+            stock_summary=stock,
         )
         snap_id = snapshot.get("id") if isinstance(snapshot, dict) else None
         return hint, (int(snap_id) if snap_id is not None else None)

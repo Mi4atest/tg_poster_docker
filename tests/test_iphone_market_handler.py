@@ -18,6 +18,11 @@ from app.bot.handlers.iphone_market_price import (
 from app.db.avito_market_watchlist_queries import ShopPriceRange
 from app.integrations.avito.market_search import MarketListing
 from app.services.iphone_market_price_service import MarketPriceEstimate
+from app.utils.buyback_estimator import (
+    BuybackVerdict,
+    UsedSalesSummary,
+    UsedStockSummary,
+)
 from app.utils.iphone_market_query import parse_iphone_market_query
 from app.utils.price_stats import PriceSummary
 
@@ -101,6 +106,54 @@ def test_market_result_shows_shop_range_after_typical():
     median = text.index("Медиана")
     assert typical < shop < median
     assert "Магазины:" not in text
+
+
+def test_market_result_shows_buyback_header_and_hides_shop_duplicate():
+    query = parse_iphone_market_query("15 pro max 256")
+    estimate = MarketPriceEstimate(
+        query=query,
+        region="Россия",
+        total_count=30,
+        matched_count=18,
+        used_count=16,
+        outlier_count=2,
+        summary=PriceSummary(16, 70_000, 65_000, 75_000),
+        private_summary=None,
+        business_summary=None,
+        fetched_at=datetime(2026, 11, 27, 9, 32),
+        snapshot_id=77,
+    )
+    verdict = BuybackVerdict(
+        buyback_max_rub=60_500,
+        expected_sale_rub=70_000,
+        signal="green",
+        signal_reason="ходовая",
+        margin_pct_applied=13,
+        margin_rub_applied=9100,
+        source="sales+avito",
+    )
+    text = format_market_estimate(
+        estimate,
+        shop_range=ShopPriceRange(count=1, min_rub=72_000, max_rub=72_000),
+        buyback_verdict=verdict,
+        sales_summary=UsedSalesSummary(
+            sold_count=4,
+            median_sale_rub=68_000,
+            median_days=6,
+        ),
+        stock_summary=UsedStockSummary(
+            count=1,
+            min_rub=72_000,
+            max_rub=72_000,
+            median_rub=72_000,
+        ),
+    )
+    assert "Выкуп до <b>60 500 ₽</b>" in text
+    assert "продажа ~70 000 ₽" in text
+    assert "ходовая" in text
+    assert "За 60д: 4 прод." in text
+    assert "В наличии: 1 шт" in text
+    assert "В магазине" not in text
 
 
 def test_market_result_shop_single_price_and_hidden_when_empty():

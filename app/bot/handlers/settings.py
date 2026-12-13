@@ -585,12 +585,16 @@ async def _build_avito_market_settings_text() -> str:
     change_url = service.get_avito_market_proxy_change_url()
     status_html = await load_market_account_status_html(detailed=True)
     status_block = f"\n{status_html}\n" if status_html else "\n"
+    margin_pct = service.get_avito_buyback_margin_pct()
+    min_margin = service.get_avito_buyback_min_margin_rub()
+    min_margin_fmt = f"{min_margin:,}".replace(",", " ")
     return (
         "📊 Оценка рынка Avito\n\n"
         "Прокси, SPFA и токен кабинета хранятся в настройках проекта (на лету, без .env).\n\n"
         f"Оценка рынка: {'вкл' if service.is_avito_market_enabled() else 'выкл'}\n"
         f"Автообновление списка: {'вкл' if service.is_avito_market_watchlist_enabled() else 'выкл'}\n"
         f"SPFA cookies: {'вкл' if service.is_avito_market_spfa_enabled() else 'выкл'}\n"
+        f"Выкуп: маржа {margin_pct}% · мин. наценка {min_margin_fmt} ₽\n"
         f"SPFA API ключ: {'задан' if service.get_spfa_api_key() else 'не задан'}\n"
         f"Прокси: {_mask_proxy_host(service.get_avito_market_proxy())}\n"
         f"Ссылка смены IP: {mask_change_ip_url(change_url) or 'не задана'}\n"
@@ -609,6 +613,8 @@ def _avito_market_keyboard():
         watchlist_enabled=bool(
             service.get_all().get("integrations", {}).get("avito_market_watchlist_enabled", True)
         ),
+        buyback_margin_pct=service.get_avito_buyback_margin_pct(),
+        buyback_min_margin_rub=service.get_avito_buyback_min_margin_rub(),
     )
 
 
@@ -796,6 +802,8 @@ async def request_integration_value(callback: CallbackQuery, state: FSMContext):
         "avito_market_proxy",
         "avito_market_proxy_change_url",
         "mobileproxy_api_token",
+        "avito_buyback_margin_pct",
+        "avito_buyback_min_margin_rub",
     ):
         return_callback = "settings_avito_market"
     elif field.startswith("avito_"):
@@ -1070,6 +1078,25 @@ async def save_integration_value(message: Message, state: FSMContext):
             get_settings_service().update({"integrations": {field: value}})
         except ValueError:
             await message.answer("❌ Укажите число (порог баланса в рублях).")
+            return
+    elif field == "avito_buyback_margin_pct":
+        try:
+            value = int(raw.replace("%", "").replace(" ", "").replace(",", ".").split(".")[0])
+            if not (5 <= value <= 35):
+                raise ValueError("range")
+            get_settings_service().update({"integrations": {field: value}})
+        except ValueError:
+            await message.answer("❌ Укажите целое число от 5 до 35 (маржа выкупа, %).")
+            return
+    elif field == "avito_buyback_min_margin_rub":
+        try:
+            digits = "".join(ch for ch in raw.replace(",", " ").replace(".", " ") if ch.isdigit())
+            value = int(digits)
+            if not (1000 <= value <= 30_000):
+                raise ValueError("range")
+            get_settings_service().update({"integrations": {field: value}})
+        except ValueError:
+            await message.answer("❌ Укажите число от 1000 до 30000 (мин. наценка, ₽).")
             return
     else:
         get_settings_service().update({"integrations": {field: raw}})

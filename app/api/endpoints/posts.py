@@ -256,10 +256,13 @@ def get_pending_count(db: Session = Depends(get_db)):
 
 @router.get("/pending")
 def get_pending_posts(db: Session = Depends(get_db)):
-    """Список черновиков без загрузки всей таблицы posts."""
+    """Список черновиков без загрузки всей таблицы posts.
+
+    Порядок: от старых к новым (FIFO) — так же идут конвейер медиа и «в очередь».
+    """
     rows = (
         _pending_posts_filter(db.query(Post))
-        .order_by(Post.created_at.desc())
+        .order_by(Post.created_at.asc(), Post.id.asc())
         .all()
     )
     return {
@@ -379,8 +382,13 @@ def delete_post(post_id: str, db: Session = Depends(get_db)):
     return None
 
 @router.post("/{post_id}", response_model=PostSchema)
-async def update_post(post_id: str, data: dict, db: Session = Depends(get_db)):
-    """Update a post."""
+async def update_post(
+    post_id: str,
+    data: dict,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
+    """Update a post. Скачивание медиа на диск — в фоне (как при create)."""
     # Проверяем, что это запрос на обновление
     if data.get("_method") != "update":
         raise HTTPException(status_code=400, detail="Invalid request method")
@@ -396,11 +404,14 @@ async def update_post(post_id: str, data: dict, db: Session = Depends(get_db)):
         # Обновляем имя поста на основе нового текста
         post.name = generate_post_name(data["text"])
 
+    media_changed = False
     if "photos" in data:
         post.photos = data["photos"]
+        media_changed = True
 
     if "videos" in data:
         post.videos = data["videos"]
+        media_changed = True
 
     if "avito_draft" in data and isinstance(data["avito_draft"], dict):
         post.avito_draft = data["avito_draft"]
@@ -419,19 +430,21 @@ async def update_post(post_id: str, data: dict, db: Session = Depends(get_db)):
         post.storage_path = f"{year}/{month}/{day}/{post.name}"
         db.commit()
 
-    persist_result = persist_post_media(post.storage_path, post.photos or [], post.videos or [])
-    write_post_sidecar(
-        post.storage_path,
-        post.text,
-        photos=post.photos or [],
-        videos=post.videos or [],
-        persist_result=persist_result,
-    )
-    if persist_result.get("errors"):
-        logger.warning(
-            "Post %s updated but media persist incomplete: %s",
+    storage_path = post.storage_path
+    text = post.text or ""
+    photos = list(post.photos or [])
+    videos = list(post.videos or [])
+
+    # Быстрый sidecar без скачивания файлов; тяжёлый persist — в фоне.
+    write_post_sidecar(storage_path, text, photos=photos, videos=videos)
+    if media_changed or photos or videos:
+        background_tasks.add_task(
+            _persist_created_post_media,
+            storage_path,
+            text,
+            photos,
+            videos,
             post_id,
-            persist_result["errors"],
         )
 
     return _post_id_to_schema(db, post_id)

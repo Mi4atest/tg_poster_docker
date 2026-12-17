@@ -14,6 +14,9 @@ _PRIMARY_EXACT = frozenset({
     "confirm_publish_all_pending",
     "evening_report_start",
     "add_to_queue_and_create",
+    "media_fill_start",
+    "media_fill_next",
+    "media_fill_resume",
 })
 
 _SUCCESS_EXACT = frozenset({

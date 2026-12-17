@@ -33,6 +33,20 @@ from app.bot.utils.post_edit_flow import (
     show_edit_text_prompt,
 )
 from app.bot.utils.post_media import collect_album_media, format_media_summary
+from app.bot.utils.media_fill import (
+    clear_media_fill,
+    get_media_fill_remaining,
+    mark_media_fill_done,
+    media_fill_progress,
+    set_media_fill_remaining,
+)
+from app.bot.utils.post_success_ui import (
+    build_media_fill_done_keyboard,
+    build_media_fill_done_text,
+    build_media_fill_prompt_keyboard,
+    build_media_fill_prompt_text,
+    post_media_counts,
+)
 from app.bot.keyboards.post_avito_keyboard import (
     format_avito_publish_block,
     get_avito_publish_keyboard,
@@ -186,6 +200,13 @@ class PostEdit(StatesGroup):
     waiting_for_text = State()
     manage_photos = State()
     manage_videos = State()
+
+
+class DraftMediaFill(StatesGroup):
+    """Конвейер: альбом → автосейв → очередь/план/следующий."""
+
+    waiting_album = State()
+    after_save = State()
 
 
 def _set_edit_mode(bot, user_id: int, enabled: bool) -> None:
@@ -3083,6 +3104,246 @@ async def edit_clear_videos(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
+# --- Конвейер «заполнить без медиа» ---
+
+
+async def _media_fill_show_current(
+    message: Message,
+    state: FSMContext,
+    *,
+    bot,
+    user_id: int,
+) -> bool:
+    """Показать текущий черновик без медиа. False — очередь конвейера пуста."""
+    remaining = get_media_fill_remaining(bot, user_id)
+    if not remaining:
+        clear_media_fill(bot, user_id)
+        await state.clear()
+        await message.edit_text(
+            "✅ Все выбранные черновики уже с медиа.\n\n"
+            "Можно добавить готовые в очередь из списка черновиков.",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [ikb("📝 К черновикам", "pending_posts")],
+                    [InlineKeyboardButton(text="🏠 Главное меню", callback_data="back_to_main")],
+                ]
+            ),
+        )
+        return False
+
+    post_id = remaining[0]
+    post = await get_post_api(post_id)
+    if not post:
+        mark_media_fill_done(bot, user_id, post_id)
+        return await _media_fill_show_current(message, state, bot=bot, user_id=user_id)
+
+    if draft_has_media(post):
+        mark_media_fill_done(bot, user_id, post_id)
+        return await _media_fill_show_current(message, state, bot=bot, user_id=user_id)
+
+    current, total = media_fill_progress(bot, user_id, remaining)
+    name = post.get("name") or "Без названия"
+    await state.set_state(DraftMediaFill.waiting_album)
+    await state.update_data(
+        media_fill_post_id=post_id,
+        media_fill_panel_message_id=message.message_id,
+    )
+    ud = bot.user_data.setdefault(user_id, {})
+    ud["selected_post"] = post_id
+    ud["selected_post_needs_media"] = True
+
+    await message.edit_text(
+        build_media_fill_prompt_text(name, current=current, total=total),
+        reply_markup=build_media_fill_prompt_keyboard(),
+        parse_mode="HTML",
+    )
+    return True
+
+
+async def start_media_fill_conveyor(
+    callback: CallbackQuery,
+    state: FSMContext,
+    *,
+    resume: bool = False,
+) -> None:
+    """Старт или продолжение конвейера заполнения медиа."""
+    user_id = callback.from_user.id
+    bot = callback.bot
+
+    posts = await get_pending_posts_api()
+    _, awaiting = split_drafts_by_media(posts or [])
+    # API уже отдаёт FIFO (created_at ASC) — сохраняем этот порядок.
+    awaiting_ids = [str(p.get("id")) for p in awaiting if p.get("id")]
+
+    if resume:
+        prev = set(get_media_fill_remaining(bot, user_id))
+        if not prev:
+            await callback.answer("Конвейер уже завершён.", show_alert=True)
+            await show_pending_posts(callback.message)
+            return
+        # Пересортировать оставшиеся по актуальному FIFO из БД.
+        ids = [pid for pid in awaiting_ids if pid in prev]
+        if not ids:
+            clear_media_fill(bot, user_id)
+            await callback.answer("Конвейер уже завершён.", show_alert=True)
+            await show_pending_posts(callback.message)
+            return
+        set_media_fill_remaining(bot, user_id, ids)
+    else:
+        ids = awaiting_ids
+        if not ids:
+            await callback.answer("Нет черновиков без фото/видео.", show_alert=True)
+            return
+        set_media_fill_remaining(bot, user_id, ids, total=len(ids))
+
+    _set_edit_mode(bot, user_id, False)
+    await callback.answer()
+    await _media_fill_show_current(
+        callback.message, state, bot=bot, user_id=user_id
+    )
+
+
+@router.callback_query(F.data == "media_fill_start")
+async def media_fill_start(callback: CallbackQuery, state: FSMContext):
+    await start_media_fill_conveyor(callback, state, resume=False)
+
+
+@router.callback_query(F.data.in_({"media_fill_next", "media_fill_resume"}))
+async def media_fill_next_or_resume(callback: CallbackQuery, state: FSMContext):
+    await start_media_fill_conveyor(callback, state, resume=True)
+
+
+@router.callback_query(F.data == "media_fill_skip")
+async def media_fill_skip(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    post_id = data.get("media_fill_post_id")
+    user_id = callback.from_user.id
+    if post_id:
+        # Пропуск: оставляем без медиа, убираем из текущей сессии конвейера.
+        remaining = get_media_fill_remaining(callback.bot, user_id)
+        set_media_fill_remaining(
+            callback.bot,
+            user_id,
+            [pid for pid in remaining if pid != str(post_id)],
+        )
+    await callback.answer("Пропущено")
+    await _media_fill_show_current(
+        callback.message, state, bot=callback.bot, user_id=user_id
+    )
+
+
+@router.callback_query(F.data == "media_fill_stop")
+async def media_fill_stop(callback: CallbackQuery, state: FSMContext):
+    clear_media_fill(callback.bot, callback.from_user.id)
+    await state.clear()
+    await callback.answer("Конвейер остановлен")
+    await show_pending_posts(callback.message)
+
+
+@router.message(DraftMediaFill.waiting_album, F.photo | F.video | F.media_group_id)
+@router.message(DraftMediaFill.after_save, F.photo | F.video | F.media_group_id)
+async def media_fill_receive_album(
+    message: Message,
+    state: FSMContext,
+    album: Optional[List[Message]] = None,
+):
+    data = await state.get_data()
+    post_id = data.get("media_fill_post_id")
+    user_id = message.from_user.id if message.from_user else None
+    if not post_id or user_id is None:
+        return
+
+    post = await get_post_api(post_id)
+    if not post:
+        await message.reply("❌ Черновик не найден.")
+        return
+
+    photos = list(post.get("photos") or [])
+    videos = list(post.get("videos") or [])
+    messages = album if album else [message]
+    photos_added, videos_added, photo_limit_hit = collect_album_media(
+        messages, photos, videos
+    )
+    if photos_added == 0 and videos_added == 0 and not photo_limit_hit:
+        return
+
+    panel_id = data.get("media_fill_panel_message_id")
+    status_text = (
+        f"⏳ Сохраняю медиа…\n"
+        f"✅ +{photos_added} фото, +{videos_added} видео"
+    )
+    if panel_id:
+        try:
+            await message.bot.edit_message_text(
+                status_text,
+                chat_id=message.chat.id,
+                message_id=panel_id,
+            )
+        except TelegramBadRequest:
+            pass
+
+    updated = await update_post_api(post_id, photos=photos, videos=videos)
+    if not updated:
+        hint = "❌ Не удалось сохранить медиа. Попробуйте ещё раз."
+        if panel_id:
+            try:
+                await message.bot.edit_message_text(
+                    hint,
+                    chat_id=message.chat.id,
+                    message_id=panel_id,
+                    reply_markup=build_media_fill_prompt_keyboard(),
+                )
+            except TelegramBadRequest:
+                await message.reply(hint)
+        else:
+            await message.reply(hint)
+        return
+
+    remaining_before = get_media_fill_remaining(message.bot, user_id)
+    if str(post_id) in remaining_before:
+        current, total = media_fill_progress(message.bot, user_id, remaining_before)
+    else:
+        total = media_fill_progress(message.bot, user_id, remaining_before)[1]
+        current = max(total - len(remaining_before), 1) if total else 1
+    remaining = mark_media_fill_done(message.bot, user_id, post_id)
+    photo_count, video_count = post_media_counts(updated)
+    name = updated.get("name") or post.get("name") or "Без названия"
+
+    ud = message.bot.user_data.setdefault(user_id, {})
+    ud["selected_post"] = post_id
+    ud["selected_post_needs_media"] = False
+
+    body = build_media_fill_done_text(
+        name,
+        photo_count,
+        video_count,
+        current=current,
+        total=total,
+        remaining=len(remaining),
+    )
+    if photo_limit_hit:
+        body += "\n\n⚠️ Лимит 10 фото — часть файлов не добавлена."
+    kb = build_media_fill_done_keyboard(post_id, remaining=len(remaining))
+
+    await state.set_state(DraftMediaFill.after_save)
+    await state.update_data(media_fill_post_id=post_id)
+
+    if panel_id:
+        try:
+            await message.bot.edit_message_text(
+                body,
+                chat_id=message.chat.id,
+                message_id=panel_id,
+                reply_markup=kb,
+                parse_mode="HTML",
+            )
+            return
+        except TelegramBadRequest:
+            pass
+    sent = await message.reply(body, reply_markup=kb, parse_mode="HTML")
+    await state.update_data(media_fill_panel_message_id=sent.message_id)
+
+
 @router.callback_query(F.data == "publish_all_pending")
 async def publish_all_pending_posts(callback: CallbackQuery):
     """Show confirmation for adding all ready drafts (with media) to queue."""
@@ -3257,6 +3518,16 @@ async def show_pending_posts(message: Message):
         shown_posts_count = 0
 
         buttons = []
+
+        if awaiting_media:
+            buttons.append(
+                [
+                    ikb(
+                        f"📷 Заполнить без медиа ({len(awaiting_media)})",
+                        "media_fill_start",
+                    )
+                ]
+            )
 
         if ready_drafts:
             queue_btn_label = (

@@ -136,13 +136,17 @@ def get_1c_edit_text_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def get_1c_saved_next_keyboard() -> InlineKeyboardMarkup:
+def get_1c_saved_next_keyboard(*, show_fill_media: bool = True) -> InlineKeyboardMarkup:
     """Клавиатура после сохранения черновика 1С в конвейере."""
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="📝 Открыть черновики", callback_data="pending_posts"),
-                InlineKeyboardButton(text="🏠 Главное меню", callback_data="back_to_main"),
-            ]
+    rows: list[list[InlineKeyboardButton]] = []
+    if show_fill_media:
+        rows.append(
+            [ikb("📷 Заполнить фото у черновиков", "media_fill_start")]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(text="📝 Открыть черновики", callback_data="pending_posts"),
+            InlineKeyboardButton(text="🏠 Главное меню", callback_data="back_to_main"),
         ]
     )
+    return InlineKeyboardMarkup(inline_keyboard=rows)

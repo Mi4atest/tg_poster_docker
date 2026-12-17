@@ -134,12 +134,24 @@ def get_scheduled_list_keyboard(items: list) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
-def get_scheduled_post_actions_keyboard(post_id: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [ikb("✏️ Перенести", f"sched_rs_start_{post_id}")],
-            [ikb("📋 В очередь сейчас", f"scheduled_promote_{post_id}")],
-            [ikb("❌ Отменить", f"scheduled_cancel_{post_id}", style="danger")],
+def get_scheduled_post_actions_keyboard(
+    post_id: str,
+    *,
+    media_fill_remaining: int = 0,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = [
+        [ikb("✏️ Перенести", f"sched_rs_start_{post_id}")],
+        [ikb("📋 В очередь сейчас", f"scheduled_promote_{post_id}")],
+        [ikb("❌ Отменить", f"scheduled_cancel_{post_id}", style="danger")],
+    ]
+    if media_fill_remaining > 0:
+        from app.bot.utils.post_success_ui import media_fill_resume_row
+
+        resume = media_fill_resume_row(media_fill_remaining)
+        if resume:
+            rows.append(resume)
+    rows.extend(
+        [
             [
                 InlineKeyboardButton(
                     text="⬅️ К запланированным", callback_data="scheduled_menu"
@@ -148,3 +160,4 @@ def get_scheduled_post_actions_keyboard(post_id: str) -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text="🏠 Главное меню", callback_data="back_to_main")],
         ]
     )
+    return InlineKeyboardMarkup(inline_keyboard=rows)

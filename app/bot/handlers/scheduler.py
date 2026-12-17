@@ -16,7 +16,10 @@ from app.bot.keyboards.scheduler_keyboard import (
 )
 from app.bot.keyboards.main_keyboard import get_create_post_entry_keyboard
 from app.bot.keyboards.post_avito_keyboard import format_post_creation_text_prompt
+from app.bot.utils.media_fill import get_media_fill_remaining, peek_media_fill_last_done
 from app.bot.utils.post_success_ui import (
+    build_media_fill_done_keyboard,
+    build_media_fill_done_text,
     build_post_queued_keyboard,
     build_post_queued_text,
     build_post_ready_keyboard,
@@ -572,17 +575,37 @@ async def back_to_post_ready(callback: CallbackQuery, state: FSMContext):
             await _answer_quietly(callback, "❌ Пост не найден", show_alert=True)
             return
         photo_count, video_count = post_media_counts(post)
-        text = build_post_ready_text(
-            post.get("name", ""),
-            photo_count,
-            video_count,
-            post=post,
-        )
+        remaining = get_media_fill_remaining(callback.bot, callback.from_user.id)
+        last_done = peek_media_fill_last_done(callback.bot, callback.from_user.id)
         await _answer_quietly(callback)
+        if last_done == post_id or remaining:
+            from app.bot.utils.media_fill import media_fill_progress
+
+            current, total = media_fill_progress(callback.bot, callback.from_user.id, remaining)
+            # Уже сохранённый пост: current = total - remaining
+            if last_done == post_id and total:
+                current = max(total - len(remaining), 1)
+            text = build_media_fill_done_text(
+                post.get("name", ""),
+                photo_count,
+                video_count,
+                current=current,
+                total=total or 1,
+                remaining=len(remaining),
+            )
+            kb = build_media_fill_done_keyboard(post_id, remaining=len(remaining))
+        else:
+            text = build_post_ready_text(
+                post.get("name", ""),
+                photo_count,
+                video_count,
+                post=post,
+            )
+            kb = build_post_ready_keyboard(post_id)
         await safe_edit_message(
             callback.message,
             text,
-            reply_markup=build_post_ready_keyboard(post_id),
+            reply_markup=kb,
             parse_mode="HTML",
         )
     except Exception as e:
@@ -619,7 +642,10 @@ async def _show_post_queued_screen(callback: CallbackQuery, state: FSMContext, p
             stats,
             avito_draft=avito_draft,
         )
-        keyboard = build_post_queued_keyboard(post_id)
+        remaining_n = len(get_media_fill_remaining(callback.bot, callback.from_user.id))
+        keyboard = build_post_queued_keyboard(
+            post_id, media_fill_remaining=remaining_n
+        )
 
         await _answer_quietly(callback, "✅ Пост добавлен в очередь")
         await safe_edit_message(

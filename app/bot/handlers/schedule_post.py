@@ -654,13 +654,18 @@ async def schedule_confirm(callback: CallbackQuery, state: FSMContext):
 
     when = format_schedule_confirm_msk(scheduled_at)
     await _answer_quietly(callback, "✅ Запланировано")
+    from app.bot.utils.media_fill import get_media_fill_remaining
+
+    remaining_n = len(get_media_fill_remaining(callback.bot, callback.from_user.id))
     await _safe_edit(
         callback.message,
         f"✅ <b>Публикация запланирована</b>\n\n"
         f"📝 {html.escape(name or 'Без названия')}\n"
         f"🕐 <b>{html.escape(when)}</b>\n\n"
         "Пост появится в разделе «Запланированные».",
-        reply_markup=get_scheduled_post_actions_keyboard(post_id),
+        reply_markup=get_scheduled_post_actions_keyboard(
+            post_id, media_fill_remaining=remaining_n
+        ),
     )
 
 

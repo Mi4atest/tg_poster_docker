@@ -122,18 +122,118 @@ def build_post_ready_text(
     return "\n".join(lines)
 
 
-def build_post_ready_keyboard(post_id: str) -> InlineKeyboardMarkup:
+def build_post_ready_keyboard(
+    post_id: str,
+    *,
+    media_fill_remaining: int = 0,
+) -> InlineKeyboardMarkup:
     """Две целевые кнопки в ряд (меньше промахов), черновики — отдельно на всю ширину."""
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            ikb("📅 Запланировать", f"schedule_post_{post_id}"),
+            ikb("📋 В очередь", f"add_to_queue_{post_id}"),
+        ],
+    ]
+    if media_fill_remaining > 0:
+        rows.append(
+            [
+                ikb(
+                    f"➡️ Следующий без медиа ({media_fill_remaining})",
+                    "media_fill_next",
+                )
+            ]
+        )
+    rows.append([InlineKeyboardButton(text="📝 В черновики", callback_data="pending_posts")])
+    rows.append([InlineKeyboardButton(text="🏠 Главное меню", callback_data="back_to_main")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_media_fill_prompt_text(
+    post_name: str,
+    *,
+    current: int,
+    total: int,
+) -> str:
+    name = html.escape(post_name or "Без названия")
+    return "\n".join(
+        [
+            f"📷 <b>Конвейер медиа</b> ({current}/{total})",
+            "",
+            f"📝 {name}",
+            "",
+            "Отправьте фото/видео альбомом в этот чат.",
+            "После загрузки можно сразу «В очередь» или «Запланировать».",
+        ]
+    )
+
+
+def build_media_fill_prompt_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                ikb("📅 Запланировать", f"schedule_post_{post_id}"),
-                ikb("📋 В очередь", f"add_to_queue_{post_id}"),
+                ikb("⏭ Пропустить", "media_fill_skip"),
+                ikb("⏹ Стоп", "media_fill_stop"),
             ],
-            [InlineKeyboardButton(text="📝 В черновики", callback_data="pending_posts")],
-            [InlineKeyboardButton(text="🏠 Главное меню", callback_data="back_to_main")],
+            [InlineKeyboardButton(text="📝 К черновикам", callback_data="pending_posts")],
         ]
     )
+
+
+def build_media_fill_done_text(
+    post_name: str,
+    photo_count: int,
+    video_count: int,
+    *,
+    current: int,
+    total: int,
+    remaining: int,
+) -> str:
+    name = html.escape(post_name or "Без названия")
+    media = _media_line(photo_count, video_count)
+    lines = [
+        f"✅ <b>Медиа добавлено</b> ({current}/{total})",
+        "",
+        f"📝 {name}",
+        media,
+        "",
+        "👉 «В очередь» / «Запланировать» — или следующий черновик.",
+    ]
+    if remaining > 0:
+        lines.append(f"Осталось без медиа: {remaining}")
+    else:
+        lines.append("Это был последний черновик без медиа.")
+    return "\n".join(lines)
+
+
+def build_media_fill_done_keyboard(
+    post_id: str,
+    *,
+    remaining: int = 0,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            ikb("📅 Запланировать", f"schedule_post_{post_id}"),
+            ikb("📋 В очередь", f"add_to_queue_{post_id}"),
+        ],
+    ]
+    if remaining > 0:
+        rows.append(
+            [ikb(f"➡️ Следующий ({remaining})", "media_fill_next")]
+        )
+    rows.append([InlineKeyboardButton(text="📝 К черновикам", callback_data="pending_posts")])
+    rows.append([InlineKeyboardButton(text="🏠 Главное меню", callback_data="back_to_main")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def media_fill_resume_row(remaining: int) -> list[InlineKeyboardButton]:
+    if remaining <= 0:
+        return []
+    return [
+        ikb(
+            f"➡️ Следующий без медиа ({remaining})",
+            "media_fill_resume",
+        )
+    ]
 
 
 def build_queue_confirm_text(
@@ -235,13 +335,18 @@ def build_post_queued_text(
     return "\n".join(lines)
 
 
-def build_post_queued_keyboard(post_id: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [ikb("🆕 Создать ещё один", f"create_another_post_{post_id}")],
-            [InlineKeyboardButton(text="🏠 Главное меню", callback_data="back_to_main")],
-        ]
-    )
+def build_post_queued_keyboard(
+    post_id: str,
+    *,
+    media_fill_remaining: int = 0,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    resume = media_fill_resume_row(media_fill_remaining)
+    if resume:
+        rows.append(resume)
+    rows.append([ikb("🆕 Создать ещё один", f"create_another_post_{post_id}")])
+    rows.append([InlineKeyboardButton(text="🏠 Главное меню", callback_data="back_to_main")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def post_media_counts(post: dict[str, Any]) -> tuple[int, int]:

@@ -5,6 +5,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 import aiohttp
+import asyncio
 import html
 import logging
 import random
@@ -47,6 +48,9 @@ from app.utils.price_tag_1c_parser import (
 
 router = Router()
 logger = logging.getLogger(__name__)
+
+# Сериализуем фоновые save 1С, чтобы FIFO (старый→новый) не ломался гонками.
+_1c_draft_save_lock = asyncio.Lock()
 
 # Define states for post creation
 class PostCreation(StatesGroup):
@@ -121,7 +125,7 @@ async def create_post_api(text, photos, videos, avito_draft=None):
 
 
 async def _finalize_post_creation(callback: CallbackQuery, state: FSMContext, avito_draft: dict):
-    """Создание поста в API и экран успеха (после шага черновика Авито)."""
+    """Создание поста в API в фоне и экран успеха (после шага медиа)."""
     data = await state.get_data()
     text = data.get("text", "")
     photos = list(data.get("photos", []))
@@ -133,36 +137,57 @@ async def _finalize_post_creation(callback: CallbackQuery, state: FSMContext, av
     if videos:
         media_info += f"📹 Видео: {len(videos)}\n"
 
-    await callback.message.edit_text(f"⏳ Создаю пост...\n\n{media_info}")
-
-    try:
-        post = await create_post_api(text, photos, videos, avito_draft=avito_draft)
-
-        if post:
-            photo_count = len(photos)
-            video_count = len(videos)
-            post_name = post.get("name", "")
-            post_id = post.get("id")
-
-            success_text = build_post_ready_text(
-                post_name, photo_count, video_count, post=post
-            )
-            keyboard = build_post_ready_keyboard(post_id)
-
-            await callback.message.edit_text(success_text, reply_markup=keyboard, parse_mode="HTML")
-            await state.update_data(post_id=post_id)
-        else:
-            await callback.message.edit_text(
-                "❌ Ошибка при создании поста. Пожалуйста, попробуйте еще раз.",
-                reply_markup=await build_main_keyboard(callback.message.bot),
-            )
-    except Exception as e:
-        await callback.message.edit_text(
-            f"❌ Произошла ошибка: {str(e)}",
-            reply_markup=await build_main_keyboard(callback.message.bot),
-        )
-
     await state.clear()
+    try:
+        await callback.message.edit_text(
+            f"⏳ Создаю пост в фоне…\n\n{media_info}\n"
+            "Можно сразу открыть меню — сообщение обновится само."
+        )
+    except TelegramBadRequest:
+        pass
+
+    bot = callback.bot
+    chat_id = callback.message.chat.id
+    message_id = callback.message.message_id
+
+    async def _create_in_background() -> None:
+        try:
+            post = await create_post_api(text, photos, videos, avito_draft=avito_draft)
+            if post:
+                success_text = build_post_ready_text(
+                    post.get("name", ""),
+                    len(photos),
+                    len(videos),
+                    post=post,
+                )
+                keyboard = build_post_ready_keyboard(post.get("id"))
+                await bot.edit_message_text(
+                    success_text,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    reply_markup=keyboard,
+                    parse_mode="HTML",
+                )
+                return
+            await bot.edit_message_text(
+                "❌ Ошибка при создании поста. Пожалуйста, попробуйте еще раз.",
+                chat_id=chat_id,
+                message_id=message_id,
+                reply_markup=await build_main_keyboard(bot),
+            )
+        except Exception as e:
+            logger.exception("background create_post failed: %s", e)
+            try:
+                await bot.edit_message_text(
+                    f"❌ Произошла ошибка: {str(e)}",
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    reply_markup=await build_main_keyboard(bot),
+                )
+            except Exception:
+                pass
+
+    asyncio.create_task(_create_in_background())
 
 
 def _avito_draft_from_state(data: dict) -> dict:
@@ -413,18 +438,9 @@ async def pc1c_save_draft_next(callback: CallbackQuery, state: FSMContext):
         return
 
     avito_draft = _avito_draft_from_state(data)
-    await callback.message.edit_text("⏳ Сохраняю черновик…")
-
-    post = await create_post_api(final_text, [], [], avito_draft=avito_draft)
-    if not post:
-        await _refresh_1c_preview(callback, state)
-        await callback.answer("❌ Не удалось сохранить черновик. Попробуйте ещё раз.", show_alert=True)
-        return
-
     session_count = int(data.get("pc1c_session_saved", 0) or 0) + 1
-    post_name = html.escape(post.get("name") or "Без названия")
 
-    # Сбрасываем временные поля для следующего ценника, но остаёмся в waiting_for_text (конвейер).
+    # Сразу освобождаем FSM — следующий ценник можно слать, не дожидаясь API.
     await state.update_data(
         raw_1c_text=None,
         pc1c_conditions=ConditionFlags().to_dict(),
@@ -438,15 +454,53 @@ async def pc1c_save_draft_next(callback: CallbackQuery, state: FSMContext):
     )
     await state.set_state(PostCreation.waiting_for_text)
 
-    await callback.message.edit_text(
-        f"✅ <b>Сохранено в черновики (ждёт фото):</b>\n"
-        f"📝 {post_name}\n"
-        f"<i>Добавлено за сессию: {session_count}</i>\n\n"
-        "📋 Отправьте следующий ценник из 1С — я сразу его распознаю.",
-        reply_markup=get_1c_saved_next_keyboard(),
-        parse_mode="HTML",
-    )
-    await callback.answer("Сохранено в черновики")
+    try:
+        await callback.message.edit_text(
+            "⏳ <b>Сохраняю черновик в фоне…</b>\n"
+            f"<i>Добавлено за сессию: {session_count}</i>\n\n"
+            "📋 Можно сразу отправить следующий ценник из 1С.",
+            reply_markup=get_1c_saved_next_keyboard(),
+            parse_mode="HTML",
+        )
+    except TelegramBadRequest:
+        pass
+    await callback.answer("Сохраняю в фоне…")
+
+    bot = callback.bot
+    chat_id = callback.message.chat.id
+    message_id = callback.message.message_id
+
+    async def _save_draft_bg() -> None:
+        async with _1c_draft_save_lock:
+            post = await create_post_api(final_text, [], [], avito_draft=avito_draft)
+        try:
+            if post:
+                post_name = html.escape(post.get("name") or "Без названия")
+                await bot.edit_message_text(
+                    f"✅ <b>Сохранено в черновики (ждёт фото):</b>\n"
+                    f"📝 {post_name}\n"
+                    f"<i>Добавлено за сессию: {session_count}</i>\n\n"
+                    "📋 Отправьте следующий ценник из 1С — я сразу его распознаю.",
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    reply_markup=get_1c_saved_next_keyboard(),
+                    parse_mode="HTML",
+                )
+            else:
+                await bot.edit_message_text(
+                    "❌ Не удалось сохранить черновик. Попробуйте ещё раз "
+                    "(можно снова вставить ценник 1С).",
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    reply_markup=get_1c_saved_next_keyboard(),
+                )
+        except TelegramBadRequest:
+            # Пользователь уже ушёл дальше по конвейеру — не мешаем.
+            pass
+        except Exception:
+            logger.exception("background 1c draft save UI update failed")
+
+    asyncio.create_task(_save_draft_bg())
 
 
 async def _proceed_1c_to_media(callback: CallbackQuery, state: FSMContext, post_text: str) -> None:

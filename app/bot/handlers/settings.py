@@ -74,6 +74,7 @@ class SettingsState(StatesGroup):
     waiting_for_backup_value = State()
     waiting_for_backup_schedule = State()
     waiting_for_price_tag_value = State()
+    waiting_for_price_tag_percent = State()
     waiting_for_1c_footer = State()
     waiting_for_vk_price_link = State()
     waiting_for_vk_price_markers = State()
@@ -2126,18 +2127,70 @@ async def open_price_tags(callback: CallbackQuery):
     await callback.answer()
 
 
-@router.callback_query(F.data == "settings_price_tags_pct_5")
-async def price_tags_set_pct_5(callback: CallbackQuery):
-    get_settings_service().update({"price_tags": {"strike_markup_percent": 5}})
+@router.callback_query(F.data.regexp(r"^settings_price_tags_pct_\d+$"))
+async def price_tags_set_pct_preset(callback: CallbackQuery):
+    from app.utils.price_tag_pricing import PRESET_STRIKE_MARKUP_PERCENTS
+
+    raw = (callback.data or "").rsplit("_", 1)[-1]
+    try:
+        pct = int(raw)
+    except ValueError:
+        await callback.answer("Ошибка", show_alert=True)
+        return
+    if pct not in PRESET_STRIKE_MARKUP_PERCENTS:
+        await callback.answer("Ошибка", show_alert=True)
+        return
+    saved = get_settings_service().set_price_tag_strike_markup_percent(pct)
     await _refresh_price_tags_screen(callback)
-    await callback.answer("Наценка: +5%")
+    await callback.answer(f"Наценка: +{saved}%")
 
 
-@router.callback_query(F.data == "settings_price_tags_pct_10")
-async def price_tags_set_pct_10(callback: CallbackQuery):
-    get_settings_service().update({"price_tags": {"strike_markup_percent": 10}})
-    await _refresh_price_tags_screen(callback)
-    await callback.answer("Наценка: +10%")
+@router.callback_query(F.data == "settings_price_tags_pct_custom")
+async def price_tags_request_custom_pct(callback: CallbackQuery, state: FSMContext):
+    from app.utils.price_tag_pricing import (
+        MAX_STRIKE_MARKUP_PERCENT,
+        MIN_STRIKE_MARKUP_PERCENT,
+    )
+
+    current = get_settings_service().get_price_tag_strike_markup_percent()
+    await state.set_state(SettingsState.waiting_for_price_tag_percent)
+    await state.update_data(input_return_callback="settings_price_tags")
+    await callback.message.edit_text(
+        "✏️ Введите свой процент наценки «цена без скидки».\n"
+        f"Допустимо: целое число от {MIN_STRIKE_MARKUP_PERCENT} до {MAX_STRIKE_MARKUP_PERCENT}.\n"
+        f"Сейчас: <b>+{current}%</b>",
+        parse_mode="HTML",
+        reply_markup=get_input_cancel_keyboard("settings_price_tags"),
+    )
+    await callback.answer()
+
+
+@router.message(SettingsState.waiting_for_price_tag_percent)
+async def save_price_tag_percent(message: Message, state: FSMContext):
+    from app.utils.price_tag_pricing import (
+        MAX_STRIKE_MARKUP_PERCENT,
+        MIN_STRIKE_MARKUP_PERCENT,
+    )
+
+    value = (message.text or "").strip().rstrip("%")
+    if value.startswith("+"):
+        value = value[1:]
+    if not value.isdigit():
+        await message.answer("❌ Введите целое число, например: 15")
+        return
+    pct = int(value)
+    if pct < MIN_STRIKE_MARKUP_PERCENT or pct > MAX_STRIKE_MARKUP_PERCENT:
+        await message.answer(
+            f"❌ Допустимый диапазон: {MIN_STRIKE_MARKUP_PERCENT}–{MAX_STRIKE_MARKUP_PERCENT}%."
+        )
+        return
+    saved = get_settings_service().set_price_tag_strike_markup_percent(pct)
+    await state.clear()
+    await message.answer(
+        f"✅ Наценка сохранена: +{saved}%\n\n{_build_price_tags_text()}",
+        parse_mode="HTML",
+        reply_markup=get_settings_price_tags_keyboard(saved),
+    )
 
 
 @router.callback_query(F.data.startswith("settings_price_tags_edit_"))

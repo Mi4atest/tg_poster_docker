@@ -493,13 +493,29 @@ def get_settings_avito_market_keyboard(
 
 
 def get_settings_price_tags_keyboard(markup_percent: int) -> InlineKeyboardMarkup:
-    pct5 = "✅ +5%" if markup_percent == 5 else "+5%"
-    pct10 = "✅ +10%" if markup_percent == 10 else "+10%"
+    from app.utils.price_tag_pricing import PRESET_STRIKE_MARKUP_PERCENTS
+
+    preset_row = []
+    for pct in PRESET_STRIKE_MARKUP_PERCENTS:
+        label = f"✅ +{pct}%" if markup_percent == pct else f"+{pct}%"
+        preset_row.append(
+            InlineKeyboardButton(
+                text=label,
+                callback_data=f"settings_price_tags_pct_{pct}",
+            )
+        )
+    if markup_percent in PRESET_STRIKE_MARKUP_PERCENTS:
+        custom_label = "✏️ Свой %"
+    else:
+        custom_label = f"✅ +{markup_percent}% (свой)"
     return InlineKeyboardMarkup(
         inline_keyboard=[
+            preset_row,
             [
-                InlineKeyboardButton(text=pct5, callback_data="settings_price_tags_pct_5"),
-                InlineKeyboardButton(text=pct10, callback_data="settings_price_tags_pct_10"),
+                InlineKeyboardButton(
+                    text=custom_label,
+                    callback_data="settings_price_tags_pct_custom",
+                )
             ],
             [
                 InlineKeyboardButton(

@@ -899,12 +899,17 @@ class SettingsService:
         return dict(self.get_all().get("price_tags") or DEFAULT_SETTINGS["price_tags"])
 
     def get_price_tag_strike_markup_percent(self) -> int:
+        from app.utils.price_tag_pricing import normalize_strike_markup_percent
+
         raw = self.get_price_tags_settings().get("strike_markup_percent", 5)
-        try:
-            v = int(raw)
-        except (TypeError, ValueError):
-            v = 5
-        return v if v in (5, 10) else 5
+        return normalize_strike_markup_percent(raw)
+
+    def set_price_tag_strike_markup_percent(self, percent: int) -> int:
+        from app.utils.price_tag_pricing import normalize_strike_markup_percent
+
+        pct = normalize_strike_markup_percent(percent)
+        self.update({"price_tags": {"strike_markup_percent": pct}})
+        return pct
 
     def get_1c_parser_settings(self) -> Dict[str, Any]:
         raw = self.get_all().get("parser_1c")

@@ -324,16 +324,19 @@ def _build_integration_platform_text(platform: str) -> str:
             f"Вид объявления: {integrations.get('avito_listing_kind', 'resale')}\n"
             f"Мультиобъявление: {'да' if integrations.get('avito_multi_listing', True) else 'нет'}\n"
             f"Доставка: {integrations.get('avito_delivery_mode', 'pickup_only')}\n"
-            f"Цена Avito −3000 (новые iPhone): "
+            f"Цена Avito −{service.get_avito_new_iphone_price_discount_rub()} "
+            f"(новые iPhone): "
             f"{'вкл' if integrations.get('avito_new_iphone_price_minus_3000', False) else 'выкл'}\n"
+            f"Сумма скидки Avito (новые iPhone): "
+            f"{service.get_avito_new_iphone_price_discount_rub()} ₽\n"
             f"Кабинет Авито (пульс): "
             f"{'вкл' if integrations.get('avito_cabinet_enabled', True) else 'выкл'}\n"
             f"Остатки новых → Авито: "
             f"{'вкл' if integrations.get('avito_new_stock_sync_enabled', False) else 'выкл'}\n"
             f"Порог алерта баланса: {integrations.get('avito_low_balance_rub', 1000)} ₽ "
             f"/ {integrations.get('avito_low_balance_days', 3)} дн.\n"
-            "При вкл −3000: при обновлении цены на Avito для «iPhone новые» уходит "
-            "магазинная цена минус 3000 ₽; в боте и на остальных площадках — без скидки."
+            "При вкл скидки: при обновлении цены на Avito для «iPhone новые» уходит "
+            "магазинная цена минус указанная сумма; в боте и на остальных площадках — без скидки."
         )
     if platform != "instagram":
         return f"🔐 Интеграция {platform}\n\n(нет текста для этой платформы)"
@@ -1099,6 +1102,18 @@ async def save_integration_value(message: Message, state: FSMContext):
         except ValueError:
             await message.answer("❌ Укажите число от 1000 до 30000 (мин. наценка, ₽).")
             return
+    elif field == "avito_new_iphone_price_discount_rub":
+        try:
+            digits = "".join(ch for ch in raw.replace(",", " ").replace(".", " ") if ch.isdigit())
+            value = int(digits)
+            if not (1 <= value <= 50_000):
+                raise ValueError("range")
+            get_settings_service().update({"integrations": {field: value}})
+        except ValueError:
+            await message.answer(
+                "❌ Укажите число от 1 до 50000 (скидка Avito для новых iPhone, ₽)."
+            )
+            return
     else:
         get_settings_service().update({"integrations": {field: raw}})
     await state.clear()
@@ -1250,12 +1265,13 @@ async def avito_cycle_delivery(callback: CallbackQuery):
 async def avito_toggle_new_iphone_minus_3000(callback: CallbackQuery):
     svc = get_settings_service()
     cur = bool(svc.get_all().get("integrations", {}).get("avito_new_iphone_price_minus_3000", False))
+    amount = svc.get_avito_new_iphone_price_discount_rub()
     svc.update({"integrations": {"avito_new_iphone_price_minus_3000": not cur}})
     await callback.message.edit_text(
         _build_integration_platform_text("avito"),
         reply_markup=get_integration_platform_keyboard("avito"),
     )
-    await callback.answer("Цена Avito −3000: " + ("выкл" if cur else "вкл"))
+    await callback.answer(f"Цена Avito −{amount}: " + ("выкл" if cur else "вкл"))
 
 
 @router.callback_query(F.data == "settings_avito_toggle_cabinet")

@@ -383,11 +383,12 @@ def get_integration_platform_keyboard(platform: str) -> InlineKeyboardMarkup:
         from app.services.settings_service import get_settings_service
 
         svc = get_settings_service()
-        minus_3000 = svc.is_avito_new_iphone_price_minus_3000_enabled()
-        minus_3000_label = (
-            "Цена Avito −3000 (новые iPhone): вкл"
-            if minus_3000
-            else "Цена Avito −3000 (новые iPhone): выкл"
+        discount_rub = svc.get_avito_new_iphone_price_discount_rub()
+        discount_on = svc.is_avito_new_iphone_price_minus_3000_enabled()
+        discount_toggle_label = (
+            f"Цена Avito −{discount_rub} (новые iPhone): вкл"
+            if discount_on
+            else f"Цена Avito −{discount_rub} (новые iPhone): выкл"
         )
         stock_sync = svc.is_avito_new_stock_sync_enabled()
         stock_label = (
@@ -404,7 +405,13 @@ def get_integration_platform_keyboard(platform: str) -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text="Вид объявления: own / resale", callback_data="settings_avito_toggle_listing_kind")],
             [InlineKeyboardButton(text="Мультиобъявление: вкл/выкл", callback_data="settings_avito_toggle_multi")],
             [InlineKeyboardButton(text="Доставка: следующий режим", callback_data="settings_avito_cycle_delivery")],
-            [InlineKeyboardButton(text=minus_3000_label, callback_data="settings_avito_toggle_new_iphone_minus_3000")],
+            [InlineKeyboardButton(text=discount_toggle_label, callback_data="settings_avito_toggle_new_iphone_minus_3000")],
+            [
+                InlineKeyboardButton(
+                    text=f"Скидка Avito (новые iPhone): {discount_rub} ₽",
+                    callback_data="settings_edit_integration_avito_new_iphone_price_discount_rub",
+                )
+            ],
             [InlineKeyboardButton(text=cabinet_label, callback_data="settings_avito_toggle_cabinet")],
             [InlineKeyboardButton(text=stock_label, callback_data="settings_avito_toggle_stock_sync")],
             [

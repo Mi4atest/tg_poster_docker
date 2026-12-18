@@ -5,7 +5,9 @@ from typing import Any, Mapping, Optional
 
 from app.utils.iphone_parser import parse_iphone_model
 
-AVITO_NEW_IPHONE_PRICE_DISCOUNT_RUB = 3000
+# Исторический дефолт; фактическая сумма берётся из настроек.
+AVITO_NEW_IPHONE_PRICE_DISCOUNT_RUB_DEFAULT = 3000
+AVITO_NEW_IPHONE_PRICE_DISCOUNT_RUB = AVITO_NEW_IPHONE_PRICE_DISCOUNT_RUB_DEFAULT
 _NEW_IPHONE_COLLECTION = "iPhone новые"
 
 
@@ -14,8 +16,9 @@ def resolve_avito_listing_price(
     price_rub: int,
     *,
     discount_enabled: Optional[bool] = None,
+    discount_rub: Optional[int] = None,
 ) -> int:
-    """Цена для Avito update_price: N или N−3000 для новых iPhone при включённом тоггле."""
+    """Цена для Avito update_price: N или N−скидка для новых iPhone при включённом тоггле."""
     try:
         base = int(price_rub)
     except (TypeError, ValueError):
@@ -40,4 +43,15 @@ def resolve_avito_listing_price(
     if parse_iphone_model(name) is None:
         return base
 
-    return max(base - AVITO_NEW_IPHONE_PRICE_DISCOUNT_RUB, 1)
+    if discount_rub is None:
+        from app.services.settings_service import get_settings_service
+
+        discount_rub = get_settings_service().get_avito_new_iphone_price_discount_rub()
+    try:
+        amount = int(discount_rub)
+    except (TypeError, ValueError):
+        amount = AVITO_NEW_IPHONE_PRICE_DISCOUNT_RUB_DEFAULT
+    if amount <= 0:
+        return base
+
+    return max(base - amount, 1)

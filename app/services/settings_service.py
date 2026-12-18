@@ -175,8 +175,9 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         "avito_category_id": None,
         "avito_location_id": None,
         "avito_auto_create_from_post": True,
-        # При обновлении цены на Avito для «iPhone новые»: уходит N−3000 ₽ (БД/VK/TG без скидки).
+        # При обновлении цены на Avito для «iPhone новые»: уходит N−скидка ₽ (БД/VK/TG без скидки).
         "avito_new_iphone_price_minus_3000": False,
+        "avito_new_iphone_price_discount_rub": 3000,
         # Оценка рынка б/у iPhone по выдаче Avito (SPFA cookies + прокси).
         "avito_market_enabled": True,
         "avito_market_use_spfa": True,
@@ -734,6 +735,17 @@ class SettingsService:
         return bool(
             self.get_all().get("integrations", {}).get("avito_new_iphone_price_minus_3000", False)
         )
+
+    def get_avito_new_iphone_price_discount_rub(self) -> int:
+        """Скидка ₽ на Avito только для новых iPhone (1…50_000, дефолт 3000)."""
+        raw = self.get_all().get("integrations", {}).get(
+            "avito_new_iphone_price_discount_rub", 3000
+        )
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            return 3000
+        return max(1, min(50_000, value))
 
     def is_avito_market_enabled(self) -> bool:
         return bool(self.get_all().get("integrations", {}).get("avito_market_enabled", True))

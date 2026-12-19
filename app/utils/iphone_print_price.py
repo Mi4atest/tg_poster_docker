@@ -1,6 +1,7 @@
-"""Сборка строк печатного прайса iPhone из БД."""
+"""Сборка строк и структурированных блоков печатного прайса iPhone из БД."""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -55,9 +56,69 @@ class PrintPriceLine:
     in_stock: bool = False
     is_blank: bool = False
     is_section: bool = False
+    color: str = ""
 
 
-# Короткие цвета в БД → маркетинговые имена для печати (линейка 17 / Air).
+@dataclass(frozen=True)
+class PriceCell:
+    """Ячейка цены для конкретного типа SIM."""
+
+    price_rub: int
+    in_stock: bool = False
+
+
+@dataclass(frozen=True)
+class MatrixRow:
+    """Строка таблицы внутри группы памяти (один цвет, 1 или 2 колонки цен)."""
+
+    color: str
+    cells: Tuple[Optional[PriceCell], ...]
+    extra_storage: str = ""
+
+    @property
+    def label(self) -> str:
+        if self.extra_storage:
+            return f"{self.color} ({self.extra_storage})"
+        return self.color
+
+    @property
+    def any_in_stock(self) -> bool:
+        return any(cell is not None and cell.in_stock for cell in self.cells)
+
+
+@dataclass(frozen=True)
+class MemoryGroup:
+    """Подгруппа памяти внутри карточки модели (например, 256 ГБ с колонками eSim / Sim+eSim)."""
+
+    memory: str
+    memory_label: str
+    storage_columns: Tuple[str, ...]
+    rows: Tuple[MatrixRow, ...]
+
+
+@dataclass(frozen=True)
+class ModelBlock:
+    """Карточка одной модели iPhone (например, iPhone 18 Pro)."""
+
+    sort_model: str
+    title: str
+    groups: Tuple[MemoryGroup, ...]
+
+
+@dataclass(frozen=True)
+class TradeInRow:
+    """Строка секции «ОБМЕННЫЕ iPhone (без комплекта)»."""
+
+    sort_model: str
+    model_label: str
+    memory: str
+    memory_label: str
+    storage: str
+    price_rub: int
+    in_stock: bool = False
+
+
+# Короткие цвета в БД → маркетинговые имена для печати (линейка 17 / Air / 18).
 _MODEL_COLOR_PRINT_ALIASES: Dict[str, Dict[str, str]] = {
     "Air": {
         "Black": "Space Black",
@@ -91,10 +152,42 @@ _MODEL_COLOR_PRINT_ALIASES: Dict[str, Dict[str, str]] = {
 }
 
 _STORAGE_SORT = {"eSim": 0, "Sim+eSim": 1, "2sim": 2}
+_MEM_NUM_RE = re.compile(r"^\s*(\d+)\s*(tb|тб|gb|гб)?\s*$", re.IGNORECASE)
 
 
 def _storage_sort_key(storage: str) -> int:
     return _STORAGE_SORT.get(storage or "", 9)
+
+
+def memory_sort_key(memory: str) -> int:
+    """Числовой ключ сортировки памяти в ГБ: 64 < 128 < 256 < 512 < 1TB(1024) < 2TB(2048)."""
+    raw = (memory or "").strip()
+    m = _MEM_NUM_RE.match(raw)
+    if not m:
+        return 10**9
+    val = int(m.group(1))
+    unit = (m.group(2) or "").lower()
+    if unit in ("tb", "тб") or val <= 8:
+        return val * 1024
+    return val
+
+
+def format_memory_label(memory: str) -> str:
+    """Человекочитаемая подпись памяти: '256' → '256 ГБ', '1TB' → '1 ТБ'."""
+    raw = (memory or "").strip()
+    m = _MEM_NUM_RE.match(raw)
+    if not m:
+        return raw
+    val = int(m.group(1))
+    unit = (m.group(2) or "").lower()
+    if unit in ("tb", "тб") or val <= 8:
+        return f"{val} ТБ"
+    return f"{val} ГБ"
+
+
+def format_price_rub(price_rub: int) -> str:
+    """Форматирование цены с пробелом в тысячах: 129900 → '129 900'."""
+    return f"{int(price_rub):,}".replace(",", " ")
 
 
 def resolve_print_color(sort_model: str, color: str) -> str:
@@ -135,13 +228,13 @@ def print_model_label(name: str) -> Optional[str]:
 
 
 def print_model_display(sort_model: str) -> str:
-    """Подпись модели в стиле скрина: PRO капсом."""
+    """Подпись модели в стиле текстового списка: PRO капсом."""
     m = (sort_model or "").strip()
     low = m.lower()
     if low == "air":
         return "Air"
     if low.endswith("e") and len(m) <= 4 and m[0].isdigit():
-        # 16E / 17E → 16e / 17e как на скрине
+        # 16E / 17E → 16e / 17e
         return m[:-1] + "e"
     parts = m.split()
     out = []
@@ -158,13 +251,33 @@ def print_model_display(sort_model: str) -> str:
     return " ".join(out)
 
 
+def print_model_card_title(sort_model: str) -> str:
+    """Чистый заголовок карточки модели для PDF: 'iPhone 17 Pro Max', 'iPhone 17e', 'iPhone Air'."""
+    m = (sort_model or "").strip()
+    low = m.lower()
+    if low == "air":
+        return "iPhone Air"
+    if low.endswith("e") and len(m) <= 4 and m[0].isdigit():
+        return f"iPhone {m[:-1]}e"
+    parts = []
+    for p in m.split():
+        pl = p.lower()
+        if pl == "pro":
+            parts.append("Pro")
+        elif pl == "max":
+            parts.append("Max")
+        elif pl == "plus":
+            parts.append("Plus")
+        else:
+            parts.append(p)
+    return f"iPhone {' '.join(parts)}" if parts else "iPhone"
+
+
 def extract_color_name_en(name: str) -> Optional[str]:
     """Английское имя цвета из названия товара (longest match)."""
     if not name:
         return None
-    # Собираем кандидатов: ключи COLOR_EMOJI_MAP + доп.
     candidates: List[str] = list(COLOR_EMOJI_MAP.keys()) + list(_EXTRA_PRINT_COLORS.keys())
-    # Уникальные, длинные первыми
     seen = set()
     ordered: List[str] = []
     for c in sorted(candidates, key=lambda x: len(x), reverse=True):
@@ -177,7 +290,6 @@ def extract_color_name_en(name: str) -> Optional[str]:
     low = name.lower()
     for c in ordered:
         if c.lower() in low:
-            # Нормализация опечаток
             if c.lower() == "lavander":
                 return "Lavender"
             return _EXTRA_PRINT_COLORS.get(c, c)
@@ -203,14 +315,13 @@ def extract_color_name_en(name: str) -> Optional[str]:
 
 
 def print_storage_label(name: str, sort_model: str) -> str:
-    """eSim / Sim+eSim для печати."""
+    """eSim / Sim+eSim / 2sim для печати."""
     st = parse_iphone_storage_type(name)
     ver = ""
     model = parse_iphone_model(name)
     if model:
         ver = get_iphone_version_from_model(model) or ""
 
-    # 17 / Air / 17E: без маркера = Sim+eSim
     needs_default = ver in ("17", "18") or sort_model in ("Air", "17E")
     if st == "esim":
         return "eSim"
@@ -220,7 +331,6 @@ def print_storage_label(name: str, sort_model: str) -> str:
         return "2sim"
     if needs_default:
         return "Sim+eSim"
-    # Для 14–16 на скрине тоже Sim+eSim
     return "Sim+eSim"
 
 
@@ -243,17 +353,18 @@ def format_new_iphone_line(product: dict) -> Optional[PrintPriceLine]:
         return None
     in_stock = product_in_stock(product)
     model_disp = print_model_display(sort_model)
-    text = _with_stock_marker(
+    text_str = _with_stock_marker(
         f"{model_disp} {mem_print} {color} {storage} - {price}",
         in_stock,
     )
     return PrintPriceLine(
-        text=text,
+        text=text_str,
         sort_model=sort_model,
         memory=mem_print,
         price_rub=price,
         storage=storage,
         in_stock=in_stock,
+        color=color,
     )
 
 
@@ -265,15 +376,14 @@ def format_tradein_line(product: dict) -> Optional[PrintPriceLine]:
     memory = parse_iphone_memory(name)
     if not memory:
         return None
-    storage = print_storage_label(name, sort_model)
-    # Для обменок на скрине: 13 PRO часто Sim+eSim; если в имени нет esim — Sim+eSim
     st = parse_iphone_storage_type(name)
     if st == "esim":
         storage = "eSim"
     elif st == "1+1":
         storage = "Sim+eSim"
+    elif st == "2sim":
+        storage = "2sim"
     else:
-        # эвристика как на скрине: Pro Max / 14 Pro → eSim, 13 Pro → Sim+eSim
         if "pro max" in sort_model.lower() or sort_model in ("14 Pro", "16 Pro", "17 Pro"):
             storage = "eSim"
         else:
@@ -283,12 +393,12 @@ def format_tradein_line(product: dict) -> Optional[PrintPriceLine]:
         return None
     in_stock = product_in_stock(product)
     model_disp = print_model_display(sort_model)
-    text = _with_stock_marker(
+    text_str = _with_stock_marker(
         f"{model_disp} {memory} {storage} - {price}",
         in_stock,
     )
     return PrintPriceLine(
-        text=text,
+        text=text_str,
         sort_model=sort_model,
         memory=memory,
         price_rub=price,
@@ -309,6 +419,7 @@ def group_lines_with_blanks(lines: Sequence[PrintPriceLine]) -> List[PrintPriceL
         lines,
         key=lambda L: (
             _model_sort_index(L.sort_model),
+            memory_sort_key(L.memory),
             L.memory,
             _storage_sort_key(L.storage),
             L.price_rub,
@@ -399,7 +510,6 @@ def split_new_into_columns(
     threshold = _model_sort_index(right_start)
     left: List[PrintPriceLine] = []
     right: List[PrintPriceLine] = []
-    # lines уже с blank-разделителями; blank наследует «текущую» сторону
     current_side = "left"
     for L in lines:
         if L.is_blank:
@@ -414,7 +524,6 @@ def split_new_into_columns(
         else:
             current_side = "left"
             left.append(L)
-    # Убрать хвостовые blank
     while left and left[-1].is_blank:
         left.pop()
     while right and right[-1].is_blank:
@@ -450,6 +559,143 @@ def build_print_catalog(
     trade_lines = dedupe_tradein_lines(trade_lines)
     trade_lines = sorted(
         trade_lines,
-        key=lambda L: (_model_sort_index(L.sort_model), L.memory, L.price_rub, L.text),
+        key=lambda L: (
+            _model_sort_index(L.sort_model),
+            memory_sort_key(L.memory),
+            L.price_rub,
+            L.text,
+        ),
     )
     return left, right, trade_lines
+
+
+def _pick_better_cell(existing: Optional[PriceCell], candidate: PriceCell) -> PriceCell:
+    if existing is None:
+        return candidate
+    if candidate.price_rub < existing.price_rub:
+        return candidate
+    if candidate.price_rub == existing.price_rub and candidate.in_stock and not existing.in_stock:
+        return candidate
+    return existing
+
+
+def _build_memory_group(memory: str, lines: Sequence[PrintPriceLine]) -> MemoryGroup:
+    """Строит компактную таблицу для одной пары (модель, память)."""
+    storages = sorted(
+        {L.storage for L in lines if L.storage},
+        key=lambda s: (_storage_sort_key(s), s),
+    )
+    if not storages:
+        storages = ["Sim+eSim"]
+
+    # Основные колонки: не более 2 (обычно eSim и Sim+eSim).
+    # Редкие 3-и типы (например 2sim) выносятся отдельными строками внизу группы.
+    primary_storages = tuple(storages[:2])
+    extra_storages = tuple(storages[2:])
+
+    primary_map: Dict[str, Dict[str, PriceCell]] = {}
+    extra_map: Dict[Tuple[str, str], PriceCell] = {}
+
+    for L in lines:
+        color = L.color or "—"
+        st = L.storage or primary_storages[0]
+        cell = PriceCell(price_rub=L.price_rub, in_stock=L.in_stock)
+        if st in primary_storages:
+            slot = primary_map.setdefault(color, {})
+            slot[st] = _pick_better_cell(slot.get(st), cell)
+        else:
+            key = (color, st)
+            extra_map[key] = _pick_better_cell(extra_map.get(key), cell)
+
+    rows: List[MatrixRow] = []
+
+    def _row_sort_key(item: Tuple[str, Dict[str, PriceCell]]) -> Tuple[int, str]:
+        color_name, by_st = item
+        min_price = min(c.price_rub for c in by_st.values())
+        return (min_price, color_name.lower())
+
+    for color_name, by_st in sorted(primary_map.items(), key=_row_sort_key):
+        cells = tuple(by_st.get(st) for st in primary_storages)
+        rows.append(MatrixRow(color=color_name, cells=cells))
+
+    # Дополнительные строки (например 2sim) — цена ставится в крайнюю правую колонку.
+    extra_items = sorted(
+        extra_map.items(),
+        key=lambda kv: (_storage_sort_key(kv[0][1]), kv[1].price_rub, kv[0][0].lower()),
+    )
+    for (color_name, st), cell in extra_items:
+        if len(primary_storages) == 2:
+            cells = (None, cell)
+        else:
+            cells = (cell,)
+        rows.append(MatrixRow(color=color_name, cells=cells, extra_storage=st))
+
+    return MemoryGroup(
+        memory=memory,
+        memory_label=format_memory_label(memory),
+        storage_columns=primary_storages,
+        rows=tuple(rows),
+    )
+
+
+def build_print_blocks(
+    new_products: Optional[List[dict]] = None,
+    tradein_products: Optional[List[dict]] = None,
+) -> Tuple[List[ModelBlock], List[TradeInRow]]:
+    """
+    Собирает структурированный каталог для блочного A4 PDF-прайса:
+    (model_blocks, tradein_rows).
+    """
+    news = new_products if new_products is not None else fetch_new_iphones()
+    trades = tradein_products if tradein_products is not None else fetch_tradein_iphones()
+
+    by_model: Dict[str, Dict[str, List[PrintPriceLine]]] = {}
+    for p in news:
+        line = format_new_iphone_line(p)
+        if not line:
+            continue
+        by_model.setdefault(line.sort_model, {}).setdefault(line.memory, []).append(line)
+
+    model_blocks: List[ModelBlock] = []
+    for sort_model in sorted(by_model.keys(), key=lambda m: (_model_sort_index(m), m)):
+        mem_dict = by_model[sort_model]
+        groups: List[MemoryGroup] = []
+        for memory in sorted(mem_dict.keys(), key=lambda m: (memory_sort_key(m), m)):
+            groups.append(_build_memory_group(memory, mem_dict[memory]))
+        model_blocks.append(
+            ModelBlock(
+                sort_model=sort_model,
+                title=print_model_card_title(sort_model),
+                groups=tuple(groups),
+            )
+        )
+
+    trade_lines: List[PrintPriceLine] = []
+    for p in trades:
+        line = format_tradein_line(p)
+        if line:
+            trade_lines.append(line)
+    trade_lines = dedupe_tradein_lines(trade_lines)
+    trade_lines = sorted(
+        trade_lines,
+        key=lambda L: (
+            _model_sort_index(L.sort_model),
+            memory_sort_key(L.memory),
+            L.price_rub,
+            L.text,
+        ),
+    )
+
+    tradein_rows: List[TradeInRow] = [
+        TradeInRow(
+            sort_model=L.sort_model,
+            model_label=print_model_card_title(L.sort_model).replace("iPhone ", ""),
+            memory=L.memory,
+            memory_label=format_memory_label(L.memory),
+            storage=L.storage,
+            price_rub=L.price_rub,
+            in_stock=L.in_stock,
+        )
+        for L in trade_lines
+    ]
+    return model_blocks, tradein_rows

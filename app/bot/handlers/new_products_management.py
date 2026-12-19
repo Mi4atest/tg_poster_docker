@@ -851,9 +851,9 @@ async def iphone_print_price_pdf(callback: CallbackQuery):
         await callback.message.answer("Ошибка при формировании PDF-прайса.")
         return
 
-    from datetime import date
+    from app.utils.time_msk import msk_now
 
-    filename = f"iphone_prices_{date.today().isoformat()}.pdf"
+    filename = f"iphone_prices_{msk_now().date().isoformat()}.pdf"
     doc = BufferedInputFile(pdf_bytes, filename=filename)
     await callback.message.answer_document(
         document=doc,

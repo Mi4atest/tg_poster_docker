@@ -5,10 +5,11 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.enums import ChatAction
 import aiohttp
+import asyncio
 import html
 import logging
-import re
 import math
+import re
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -2299,19 +2300,12 @@ async def product_confirm_action(callback: CallbackQuery, state: FSMContext):
         if not result:
             await callback.answer("❌ Ошибка восстановления", show_alert=True)
             return
+        # Сразу отвечаем UI: правки Max/IG/VK не должны держать callback минутами.
+        try:
+            await callback.answer("✅ Товар восстановлен")
+        except Exception:
+            pass
         updated_product = result.get("product") or await get_product_api(product_id)
-        if updated_product and updated_product.get("telegram_link"):
-            await remove_telegram_post_unavailable(updated_product.get("telegram_link"))
-        resolved_max_link = resolve_product_max_link(updated_product)
-        if resolved_max_link:
-            await remove_max_post_unavailable(resolved_max_link)
-        if updated_product and resolve_product_instagram_media_id(updated_product):
-            await remove_instagram_post_unavailable(updated_product)
-        if updated_product and resolve_product_vk_post_id(updated_product):
-            await remove_vk_post_unavailable(updated_product)
-
-        await callback.answer("✅ Товар восстановлен")
-        updated_product = await get_product_api(product_id)
         if updated_product:
             status = updated_product.get("status", "active")
             text, avito_snapshot_id = await build_product_card_with_avito(updated_product)
@@ -2327,12 +2321,41 @@ async def product_confirm_action(callback: CallbackQuery, state: FSMContext):
                 ),
                 parse_mode="HTML",
             )
-        try:
-            from app.bot.utils.used_products_lists import refresh_used_products_catalogs
 
-            await refresh_used_products_catalogs(callback.bot)
-        except Exception as upd_err:
-            logger.warning("Failed to update used products list in channel: %s", upd_err)
+
+        async def _restore_platforms(product: dict) -> None:
+            try:
+                if product.get("id"):
+                    from app.services.telegram_sync_service import get_telegram_sync_service
+
+                    tg = get_telegram_sync_service()
+                    tg.start(callback.bot)
+                    job = await tg.enqueue_product_post(int(product["id"]), reason="restore")
+                    await tg.wait_job(job.id)
+                resolved_max_link = resolve_product_max_link(product)
+                if resolved_max_link:
+                    await remove_max_post_unavailable(resolved_max_link)
+                if resolve_product_instagram_media_id(product):
+                    await remove_instagram_post_unavailable(product)
+                if resolve_product_vk_post_id(product):
+                    await remove_vk_post_unavailable(product)
+                try:
+                    from app.bot.utils.used_products_lists import refresh_used_products_catalogs
+
+                    await refresh_used_products_catalogs(callback.bot)
+                except Exception as upd_err:
+                    logger.warning(
+                        "Failed to update used products list after restore: %s", upd_err
+                    )
+            except Exception as restore_exc:
+                logger.warning(
+                    "Restore platforms failed product_id=%s: %s",
+                    product_id,
+                    restore_exc,
+                )
+
+        if updated_product:
+            asyncio.create_task(_restore_platforms(updated_product))
     
     elif action == "delete":
         result = await delete_product_api(product_id)
@@ -3364,441 +3387,46 @@ async def get_telegram_message_text(chat_id: str, message_id: int) -> tuple[Opti
         return None, False
 
 
+async def _sync_telegram_post_by_link(telegram_link: str, *, reason: str) -> bool:
+    """Поставить правку поста в очередь Telegram и дождаться результата."""
+    if not telegram_link:
+        return False
+    from app.services.telegram_sync_service import get_telegram_sync_service
+
+    service = get_telegram_sync_service()
+    service.start()
+    job = await service.enqueue_product_post_by_link(telegram_link, reason=reason)
+    if job is None:
+        logger.warning("No product for telegram_link %s", telegram_link)
+        return False
+    finished = await service.wait_job(job.id)
+    return bool(finished.ok)
+
+
 async def update_telegram_post_price(telegram_link: str, old_price: str, new_price: str) -> bool:
-    """Обновить цену в Telegram сообщении, сохраняя форматирование. True при успешном edit."""
+    """Обновить цену в Telegram-посте через очередь записи в канал."""
+    _ = (old_price, new_price)
     try:
-        from app.config.settings import TELEGRAM_BOT_TOKEN
-        from app.services.settings_service import get_settings_service
-        TELEGRAM_CHANNEL_ID = get_settings_service().get_telegram_channel_id()
-        from aiogram import Bot
-        from aiogram.enums import ParseMode
-        from app.utils.text_formatter import format_for_telegram
-        import re
-
-        match = re.search(r"/(\d+)$", telegram_link)
-        if not match:
-            logger.error("Could not extract message_id from link: %s", telegram_link)
-            return False
-
-        message_id = int(match.group(1))
-        logger.info("Updating price in Telegram message %s", message_id)
-
-        chat_id = TELEGRAM_CHANNEL_ID
-
-        import asyncio
-
-        post = await asyncio.to_thread(_fetch_post_by_telegram_link, telegram_link)
-        if not post:
-            logger.warning("Post with telegram_link %s not found in database", telegram_link)
-            return False
-
-        original_text = post.get("text") or ""
-
-        new_price_clean = re.sub(r"[^\d.,]", "", new_price).replace(",", ".").replace(" ", "")
-        try:
-            new_price_value = float(new_price_clean)
-            formatted_price_value = f"{int(new_price_value):,}".replace(",", " ")
-        except (ValueError, TypeError):
-            formatted_price_value = new_price_clean
-
-        price_patterns = [
-            (r"(Цена:?\s*)(\d+[\s\.,]?\d*)\s*(?:₽|руб|р\.?|RUB)", f"Цена: {formatted_price_value}₽"),
-            (r"(\d+[\s\.,]?\d*)\s*(?:₽|руб|р\.?|RUB)", f"{formatted_price_value}₽"),
-        ]
-
-        updated_text = original_text
-        replaced = False
-        for pattern, replacement in price_patterns:
-            if re.search(pattern, original_text, re.IGNORECASE):
-                updated_text = re.sub(pattern, replacement, original_text, count=1, flags=re.IGNORECASE)
-                replaced = True
-                logger.info("Price replaced in original text using pattern: %s", pattern)
-                break
-
-        if not replaced:
-            logger.warning("Could not find price pattern in text to replace")
-            return False
-
-        formatted_text = format_for_telegram(updated_text, signature_enabled=True)
-
-        from app.bot.utils.telegram_edit import (
-            edit_message_caption_safe,
-            edit_message_text_safe,
-        )
-
-        bot = Bot(token=TELEGRAM_BOT_TOKEN)
-        try:
-            has_media = bool(post.get("photos") or post.get("videos"))
-            if has_media:
-                logger.info("Editing caption for media message %s to update price", message_id)
-                ok = await edit_message_caption_safe(
-                    bot,
-                    chat_id=chat_id,
-                    message_id=message_id,
-                    caption=formatted_text,
-                    parse_mode=ParseMode.MARKDOWN_V2,
-                )
-                if ok:
-                    logger.info("Telegram post %s price updated successfully", message_id)
-                    return True
-                ok = await edit_message_caption_safe(
-                    bot,
-                    chat_id=chat_id,
-                    message_id=message_id,
-                    caption=formatted_text,
-                )
-                if ok:
-                    logger.info("Telegram post %s price updated (without parse_mode)", message_id)
-                return ok
-            logger.info("Editing text for text message %s to update price", message_id)
-            ok = await edit_message_text_safe(
-                bot,
-                chat_id=chat_id,
-                message_id=message_id,
-                text=formatted_text,
-                parse_mode=ParseMode.MARKDOWN_V2,
-            )
-            if ok:
-                logger.info("Telegram post %s price updated successfully", message_id)
-                return True
-            ok = await edit_message_text_safe(
-                bot,
-                chat_id=chat_id,
-                message_id=message_id,
-                text=formatted_text,
-            )
-            if ok:
-                logger.info("Telegram post %s price updated (without parse_mode)", message_id)
-            return ok
-        finally:
-            await bot.session.close()
-
+        return await _sync_telegram_post_by_link(telegram_link, reason="price")
     except Exception as e:
         logger.error("Error updating Telegram post price: %s", e, exc_info=True)
         return False
 
 
 async def remove_telegram_post_unavailable(telegram_link: str):
-    """Убрать пометку #неактуально из Telegram поста, сохраняя форматирование."""
+    """Снять пометку #неактуально через очередь записи в канал."""
     try:
-        from app.config.settings import TELEGRAM_BOT_TOKEN
-        from app.services.settings_service import get_settings_service
-        TELEGRAM_CHANNEL_ID = get_settings_service().get_telegram_channel_id()
-        from aiogram import Bot
-        from aiogram.enums import ParseMode
-        from app.utils.text_formatter import format_for_telegram, format_for_telegram_plain
-        import re
-        import asyncio
-        
-        match = re.search(r'/(\d+)$', telegram_link)
-        if not match:
-            logger.error(f"Could not extract message_id from link: {telegram_link}")
-            return
-        
-        message_id = int(match.group(1))
-        logger.info(f"Removing #неактуально from Telegram message {message_id}")
-        chat_id = TELEGRAM_CHANNEL_ID
-        
-        def _parse_retry_seconds(err: Exception) -> int:
-            s = str(err)
-            m = re.search(r'[Rr]etry in (\d+) seconds', s) or re.search(r'retry after (\d+)', s)
-            return int(m.group(1)) if m else 0
-
-        if True:
-            post = await asyncio.to_thread(_fetch_post_by_telegram_link, telegram_link)
-            if not post:
-                logger.warning(f"Post with telegram_link {telegram_link} not found in database")
-                return
-            
-            original_text = post.get("text") or ""
-            text_without_unavailable = original_text
-            if text_without_unavailable.startswith("#неактуально"):
-                text_without_unavailable = text_without_unavailable.replace("#неактуально", "", 1).strip()
-                text_without_unavailable = re.sub(r'^\n+', '', text_without_unavailable)
-            elif text_without_unavailable.startswith("\\#неактуально"):
-                text_without_unavailable = text_without_unavailable.replace("\\#неактуально", "", 1).strip()
-                text_without_unavailable = re.sub(r'^\n+', '', text_without_unavailable)
-            
-            formatted_text = format_for_telegram(text_without_unavailable, signature_enabled=True)
-            plain_text = format_for_telegram_plain(text_without_unavailable, signature_enabled=True)
-            
-            async def _edit_caption_retry():
-                err = None
-                for attempt in range(2):
-                    if attempt > 0 and err is not None:
-                        sec = _parse_retry_seconds(err)
-                        if sec > 0:
-                            logger.info(f"Flood control: waiting {sec}s before retry (remove #неактуально) message {message_id}")
-                            await asyncio.sleep(sec)
-                    try:
-                        await bot.edit_message_caption(
-                            chat_id=chat_id,
-                            message_id=message_id,
-                            caption=formatted_text,
-                            parse_mode=ParseMode.MARKDOWN_V2
-                        )
-                        return True
-                    except Exception as e:
-                        err = e
-                        if attempt == 0 and _parse_retry_seconds(e) == 0:
-                            raise
-                raise err
-            
-            async def _edit_text_retry():
-                err = None
-                for attempt in range(2):
-                    if attempt > 0 and err is not None:
-                        sec = _parse_retry_seconds(err)
-                        if sec > 0:
-                            logger.info(f"Flood control: waiting {sec}s before retry (remove #неактуально) message {message_id}")
-                            await asyncio.sleep(sec)
-                    try:
-                        await bot.edit_message_text(
-                            chat_id=chat_id,
-                            message_id=message_id,
-                            text=formatted_text,
-                            parse_mode=ParseMode.MARKDOWN_V2
-                        )
-                        return True
-                    except Exception as e:
-                        err = e
-                        if attempt == 0 and _parse_retry_seconds(e) == 0:
-                            raise
-                raise err
-            
-            bot = Bot(token=TELEGRAM_BOT_TOKEN)
-            try:
-                has_media = bool(post.get("photos") or post.get("videos"))
-                if has_media:
-                    logger.info(f"Editing caption for media message {message_id} to remove #неактуально")
-                    try:
-                        await _edit_caption_retry()
-                        logger.info(f"Telegram post {message_id} #неактуально removed successfully")
-                    except Exception as e:
-                        logger.error(f"Error editing Telegram message caption {message_id}: {str(e)}")
-                        sec = _parse_retry_seconds(e)
-                        if sec > 0:
-                            logger.info(f"Waiting {sec}s before fallback (remove #неактуально) message {message_id}")
-                            await asyncio.sleep(sec)
-                        e2 = None
-                        for fallback_attempt in range(2):
-                            if fallback_attempt > 0 and e2 is not None:
-                                sec2 = _parse_retry_seconds(e2)
-                                wait_sec = max(sec2, 6) + 2
-                                await asyncio.sleep(wait_sec)
-                            try:
-                                await bot.edit_message_caption(
-                                    chat_id=chat_id,
-                                    message_id=message_id,
-                                    caption=plain_text
-                                )
-                                logger.info(f"Telegram post {message_id} #неактуально removed (without parse_mode)")
-                                break
-                            except Exception as e2:
-                                logger.error(f"Error editing caption (without parse_mode) {message_id}: {str(e2)}")
-                                if fallback_attempt == 1 or _parse_retry_seconds(e2) == 0:
-                                    break
-                else:
-                    logger.info(f"Editing text for text message {message_id} to remove #неактуально")
-                    try:
-                        await _edit_text_retry()
-                        logger.info(f"Telegram post {message_id} #неактуально removed successfully")
-                    except Exception as e:
-                        logger.error(f"Error editing Telegram message text {message_id}: {str(e)}")
-                        sec = _parse_retry_seconds(e)
-                        if sec > 0:
-                            await asyncio.sleep(sec)
-                        e2 = None
-                        for fallback_attempt in range(2):
-                            if fallback_attempt > 0 and e2 is not None:
-                                wait_sec = max(_parse_retry_seconds(e2), 6) + 2
-                                await asyncio.sleep(wait_sec)
-                            try:
-                                await bot.edit_message_text(
-                                    chat_id=chat_id,
-                                    message_id=message_id,
-                                    text=plain_text
-                                )
-                                logger.info(f"Telegram post {message_id} #неактуально removed (without parse_mode)")
-                                break
-                            except Exception as e2:
-                                logger.error(f"Error editing text (without parse_mode) {message_id}: {str(e2)}")
-                                if fallback_attempt == 1 or _parse_retry_seconds(e2) == 0:
-                                    break
-            finally:
-                await bot.session.close()
-
+        await _sync_telegram_post_by_link(telegram_link, reason="restore")
     except Exception as e:
-        logger.error(f"Error removing #неактуально from Telegram post: {str(e)}", exc_info=True)
+        logger.error("Error removing #неактуально from Telegram post: %s", e, exc_info=True)
 
 
 async def mark_telegram_post_unavailable(telegram_link: str) -> bool:
-    """Отредактировать пост в Telegram, добавив пометку #неактуально с сохранением форматирования. Возвращает успех."""
+    """Поставить #неактуально через очередь записи в канал."""
     try:
-        from app.config.settings import TELEGRAM_BOT_TOKEN
-        from app.services.settings_service import get_settings_service
-        TELEGRAM_CHANNEL_ID = get_settings_service().get_telegram_channel_id()
-        from aiogram import Bot
-        from aiogram.enums import ParseMode
-        import re
-        
-        # Извлекаем message_id из ссылки
-        match = re.search(r'/(\d+)$', telegram_link)
-        if not match:
-            logger.error(f"Could not extract message_id from link: {telegram_link}")
-            return False
-        
-        message_id = int(match.group(1))
-        logger.info(f"Editing Telegram message {message_id} from link: {telegram_link}")
-        chat_id = TELEGRAM_CHANNEL_ID
-        logger.info(f"Using chat_id: {chat_id}")
-        
-        # Получаем пост из БД (в отдельном потоке, чтобы не блокировать event loop)
-        import asyncio as _asyncio
-
-        post = await _asyncio.to_thread(_fetch_post_by_telegram_link, telegram_link)
-        if not post:
-            logger.warning(f"Post with telegram_link {telegram_link} not found in database")
-            return False
-
-        # Получаем исходный текст поста (без форматирования для Telegram)
-        original_text = post.get("text") or ""
-
-        if original_text.startswith("#неактуально") or original_text.startswith("\\#неактуально"):
-            logger.info(f"Message {message_id} already marked as unavailable")
-            return True
-
-        text_with_unavailable = f"#неактуально\n\n{original_text}"
-
-        from app.utils.text_formatter import format_for_telegram, format_for_telegram_plain
-        import asyncio
-        formatted_text = format_for_telegram(text_with_unavailable, signature_enabled=True)
-        plain_text = format_for_telegram_plain(text_with_unavailable, signature_enabled=True)
-        has_media = bool(post.get("photos") or post.get("videos"))
-        logger.info(f"New text length: {len(formatted_text)}, post has media: {has_media}")
-
-        def _parse_retry_seconds(err: Exception) -> int:
-            s = str(err)
-            m = re.search(r'[Rr]etry in (\d+) seconds', s) or re.search(r'retry after (\d+)', s)
-            return int(m.group(1)) if m else 0
-
-        async def _edit_caption_with_retry():
-            err = None
-            for attempt in range(2):
-                if attempt > 0 and err is not None:
-                    sec = _parse_retry_seconds(err)
-                    if sec > 0:
-                        logger.info(f"Flood control: waiting {sec}s before retry for message {message_id}")
-                        await asyncio.sleep(sec)
-                try:
-                    await bot.edit_message_caption(
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        caption=formatted_text,
-                        parse_mode=ParseMode.MARKDOWN_V2
-                    )
-                    return True
-                except Exception as e:
-                    err = e
-                    if attempt == 0 and _parse_retry_seconds(e) == 0:
-                        raise
-            raise err
-
-        async def _edit_text_with_retry():
-            err = None
-            for attempt in range(2):
-                if attempt > 0 and err is not None:
-                    sec = _parse_retry_seconds(err)
-                    if sec > 0:
-                        logger.info(f"Flood control: waiting {sec}s before retry for message {message_id}")
-                        await asyncio.sleep(sec)
-                try:
-                    await bot.edit_message_text(
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        text=formatted_text,
-                        parse_mode=ParseMode.MARKDOWN_V2
-                    )
-                    return True
-                except Exception as e:
-                    err = e
-                    if attempt == 0 and _parse_retry_seconds(e) == 0:
-                        raise
-            raise err
-
-        bot = Bot(token=TELEGRAM_BOT_TOKEN)
-        edit_ok = False
-        try:
-            if has_media:
-                logger.info(f"Editing caption for media message {message_id}")
-                try:
-                    await _edit_caption_with_retry()
-                    logger.info(f"Telegram post {message_id} caption marked as unavailable successfully")
-                    edit_ok = True
-                except Exception as e:
-                    logger.error(f"Error editing Telegram message caption {message_id}: {str(e)}")
-                    sec = _parse_retry_seconds(e)
-                    if sec > 0:
-                        logger.info(f"Waiting {sec}s before fallback edit for message {message_id}")
-                        await asyncio.sleep(sec)
-                    e2: Optional[Exception] = None
-                    for fallback_attempt in range(2):
-                        if fallback_attempt > 0:
-                            sec2 = _parse_retry_seconds(e2) if e2 is not None else 0
-                            wait_sec = max(sec2, 6) + 2
-                            logger.info(f"Waiting {wait_sec}s before fallback retry for message {message_id}")
-                            await asyncio.sleep(wait_sec)
-                        try:
-                            await bot.edit_message_caption(
-                                chat_id=chat_id,
-                                message_id=message_id,
-                                caption=plain_text
-                            )
-                            logger.info(f"Telegram post {message_id} caption marked as unavailable (without parse_mode)")
-                            edit_ok = True
-                            break
-                        except Exception as e2:
-                            logger.error(f"Error editing Telegram message caption {message_id} (without parse_mode): {str(e2)}")
-                            if fallback_attempt == 1 or _parse_retry_seconds(e2) == 0:
-                                break
-            else:
-                logger.info(f"Editing text for text message {message_id}")
-                try:
-                    await _edit_text_with_retry()
-                    logger.info(f"Telegram post {message_id} marked as unavailable successfully")
-                    edit_ok = True
-                except Exception as e:
-                    logger.error(f"Error editing Telegram message text {message_id}: {str(e)}")
-                    sec = _parse_retry_seconds(e)
-                    if sec > 0:
-                        logger.info(f"Waiting {sec}s before fallback edit for message {message_id}")
-                        await asyncio.sleep(sec)
-                    e2: Optional[Exception] = None
-                    for fallback_attempt in range(2):
-                        if fallback_attempt > 0 and e2 is not None:
-                            sec2 = _parse_retry_seconds(e2)
-                            wait_sec = max(sec2, 6) + 2
-                            logger.info(f"Waiting {wait_sec}s before fallback text retry for message {message_id}")
-                            await asyncio.sleep(wait_sec)
-                        try:
-                            await bot.edit_message_text(
-                                chat_id=chat_id,
-                                message_id=message_id,
-                                text=plain_text
-                            )
-                            logger.info(f"Telegram post {message_id} marked as unavailable (without parse_mode)")
-                            edit_ok = True
-                            break
-                        except Exception as e2:
-                            logger.error(f"Error editing Telegram message text {message_id} (without parse_mode): {str(e2)}")
-                            if fallback_attempt == 1 or _parse_retry_seconds(e2) == 0:
-                                break
-        finally:
-            await bot.session.close()
-        return edit_ok
-
+        return await _sync_telegram_post_by_link(telegram_link, reason="unavailable")
     except Exception as e:
-        logger.error(f"Error marking Telegram post as unavailable: {str(e)}", exc_info=True)
+        logger.error("Error marking Telegram post as unavailable: %s", e, exc_info=True)
         return False
 
 

@@ -7,6 +7,11 @@ from datetime import datetime, timezone
 import io
 from PIL import Image, ImageDraw, ImageFont
 
+from app.bot.utils.telegram_channel_client import (
+    classify_telegram_error,
+    get_channel_bot,
+    send_channel_photo,
+)
 from app.config.settings import TELEGRAM_BOT_TOKEN
 from app.db.database import SessionLocal
 from app.api.models.story import Story, StoryPublicationLog
@@ -17,9 +22,11 @@ logger = logging.getLogger(__name__)
 class TelegramStoryPublisher:
     """Class for publishing stories to Telegram channel."""
 
-    def __init__(self):
+    def __init__(self, bot=None):
         """Initialize Telegram bot."""
-        self.bot = Bot(token=TELEGRAM_BOT_TOKEN)
+        self.bot = get_channel_bot(bot)
+        self.last_error = None
+        self.last_error_kind = None
 
     async def create_story_image(self, file_id, model_name, price):
         """Create a story image with model name and price overlay."""
@@ -129,11 +136,18 @@ class TelegramStoryPublisher:
                 caption += f"\nПодробнее: {story.post_link}"
 
             # Send story to Telegram channel
-            message = await self.bot.send_photo(
-                TELEGRAM_CHANNEL_ID,
-                InputFile(story_image_buffer.getvalue()),
-                caption=caption
+            send_result = await send_channel_photo(
+                chat_id=TELEGRAM_CHANNEL_ID,
+                photo=InputFile(story_image_buffer.getvalue()),
+                caption=caption,
+                bot=self.bot,
+                defer_flood=True,
             )
+            if not send_result.ok:
+                self.last_error = send_result.error
+                self.last_error_kind = send_result.error_kind
+                return False
+            message = send_result.value
 
             # Update story status in database
             story.is_published = True
@@ -167,9 +181,26 @@ class TelegramStoryPublisher:
             return False
         finally:
             db.close()
-            await self.bot.session.close()
+
+async def publish_story_now(story_id, bot=None):
+    """Фактическая публикация сторис через общий лимитер канала."""
+    publisher = TelegramStoryPublisher(bot=bot)
+    try:
+        ok = await publisher.publish_story(story_id)
+        if ok:
+            return True, None, None
+        return False, publisher.last_error or "story publish failed", publisher.last_error_kind or "other"
+    except Exception as e:
+        kind, _permanent = classify_telegram_error(e)
+        return False, str(e), kind
+
 
 async def publish_story_to_telegram(story_id):
-    """Publish a story to Telegram channel."""
-    publisher = TelegramStoryPublisher()
-    return await publisher.publish_story(story_id)
+    """Поставить сторис в очередь Telegram и дождаться результата."""
+    from app.services.telegram_sync_service import get_telegram_sync_service
+
+    service = get_telegram_sync_service()
+    service.start()
+    job = await service.enqueue_story(story_id)
+    finished = await service.wait_job(job.id)
+    return bool(finished.ok)

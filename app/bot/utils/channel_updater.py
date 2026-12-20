@@ -9,9 +9,6 @@ import json
 import logging
 from typing import Any, Dict, List, Optional
 
-from aiogram.enums import ParseMode
-
-from app.bot.utils.telegram_edit import edit_message_text_safe
 from app.config.settings import AVAILABILITY_USE_CAPTION
 from app.db.database import SessionLocal
 from app.services.settings_service import get_settings_service
@@ -98,6 +95,30 @@ def _build_price_parts(message_ids: List[int]) -> tuple[List[str], Dict[str, Any
     return parts, dict(rendered.stats or {})
 
 
+def build_availability_channel_chunks() -> tuple[List[int], List[str]]:
+    """ID сообщений прайса и актуальные части текста."""
+    message_ids = _get_stored_message_ids()
+    if not message_ids:
+        return [], []
+    parts, stats = _build_price_parts(message_ids)
+    logger.info(
+        "TG price refresh: ids=%s parts=%s lens=%s matched=%s",
+        message_ids,
+        len(parts),
+        [len(p) for p in parts],
+        (stats or {}).get("matched_or_priced"),
+    )
+    if len(parts) > len(message_ids):
+        logger.warning(
+            "Прайс разбит на %s частей, а ID сообщений только %s — хвост не поместится",
+            len(parts),
+            len(message_ids),
+        )
+    max_len = TELEGRAM_CAPTION_MAX_LENGTH if AVAILABILITY_USE_CAPTION else TELEGRAM_MESSAGE_MAX_LENGTH
+    trimmed = [(p or "—")[:max_len] for p in parts]
+    return list(message_ids), trimmed
+
+
 async def get_or_create_availability_message(bot) -> Optional[int]:
     """
     Обновляет сообщения прайса в ТГ-канале (только edit существующих ID).
@@ -117,56 +138,22 @@ async def get_or_create_availability_message(bot) -> Optional[int]:
         )
         return None
 
-    parts, stats = await asyncio.to_thread(_build_price_parts, message_ids)
-    logger.info(
-        "TG price refresh: ids=%s parts=%s lens=%s matched=%s",
-        message_ids,
-        len(parts),
-        [len(p) for p in parts],
-        (stats or {}).get("matched_or_priced"),
-    )
+    from app.services.telegram_sync_service import get_telegram_sync_service
 
-    if len(parts) > len(message_ids):
-        logger.warning(
-            "Прайс разбит на %s частей, а ID сообщений только %s — хвост не поместится",
-            len(parts),
-            len(message_ids),
-        )
-
-    edited = 0
-    for i, mid in enumerate(message_ids):
-        chunk = parts[i] if i < len(parts) else "—"
-        try:
-            if AVAILABILITY_USE_CAPTION:
-                await bot.edit_message_caption(
-                    chat_id=chat_id,
-                    message_id=mid,
-                    caption=chunk[:TELEGRAM_CAPTION_MAX_LENGTH],
-                    parse_mode=ParseMode.HTML,
-                )
-                ok = True
-            else:
-                ok = await edit_message_text_safe(
-                    bot,
-                    chat_id=chat_id,
-                    message_id=mid,
-                    text=chunk,
-                    parse_mode=ParseMode.HTML,
-                    link_preview_disabled=True,
-                )
-            if ok:
-                edited += 1
-            else:
-                logger.warning("Could not edit price message %s", mid)
-        except Exception as e:
-            logger.warning("Could not edit price message %s: %s", mid, e)
+    service = get_telegram_sync_service()
+    if bot is not None:
+        service.start(bot)
+    job = await service.enqueue_availability()
+    finished = await service.wait_job(job.id)
+    if not finished.ok:
+        return None
 
     try:
         await asyncio.to_thread(_set_stored_message_ids, message_ids)
     except Exception:
         logger.exception("store availability_message_ids raised (ignored)")
 
-    return message_ids[0] if edited else None
+    return message_ids[0]
 
 
 async def update_availability_message(bot) -> bool:

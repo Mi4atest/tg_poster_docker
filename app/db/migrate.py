@@ -807,6 +807,92 @@ def ensure_avito_cabinet_tables() -> bool:
         return False
 
 
+def ensure_telegram_sync_tables() -> bool:
+    """Очередь записи в Telegram-канал и журнал успешных правок."""
+    created = False
+    try:
+        inspector = inspect(engine)
+        tables = inspector.get_table_names()
+        with engine.connect() as conn:
+            if "telegram_sync_queue" not in tables:
+                conn.execute(
+                    text(
+                        """
+                        CREATE TABLE telegram_sync_queue (
+                            id SERIAL PRIMARY KEY,
+                            job_type VARCHAR(32) NOT NULL,
+                            coalesce_key VARCHAR(128) NOT NULL,
+                            priority INTEGER NOT NULL DEFAULT 50,
+                            status VARCHAR(16) NOT NULL DEFAULT 'pending',
+                            attempts INTEGER NOT NULL DEFAULT 0,
+                            next_attempt_at TIMESTAMP,
+                            last_error TEXT,
+                            last_error_kind VARCHAR(32),
+                            state_version INTEGER NOT NULL DEFAULT 1,
+                            payload TEXT,
+                            checksum VARCHAR(64),
+                            created_at TIMESTAMP,
+                            updated_at TIMESTAMP
+                        )
+                        """
+                    )
+                )
+                created = True
+            conn.execute(
+                text(
+                    """
+                    CREATE INDEX IF NOT EXISTS ix_telegram_sync_queue_ready
+                    ON telegram_sync_queue (status, next_attempt_at, priority, id)
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    """
+                    CREATE INDEX IF NOT EXISTS ix_telegram_sync_queue_coalesce
+                    ON telegram_sync_queue (coalesce_key, status)
+                    """
+                )
+            )
+            if "telegram_post_sync_state" not in tables:
+                conn.execute(
+                    text(
+                        """
+                        CREATE TABLE telegram_post_sync_state (
+                            product_id INTEGER PRIMARY KEY,
+                            checksum VARCHAR(64),
+                            synced_status VARCHAR(32),
+                            synced_price VARCHAR,
+                            updated_at TIMESTAMP
+                        )
+                        """
+                    )
+                )
+                created = True
+            if "telegram_message_sync_state" not in tables:
+                conn.execute(
+                    text(
+                        """
+                        CREATE TABLE telegram_message_sync_state (
+                            chat_id VARCHAR(64) NOT NULL,
+                            message_id INTEGER NOT NULL,
+                            checksum VARCHAR(64),
+                            updated_at TIMESTAMP,
+                            PRIMARY KEY (chat_id, message_id)
+                        )
+                        """
+                    )
+                )
+                created = True
+            conn.commit()
+        if created:
+            logger.info("Таблицы синхронизации Telegram созданы")
+        return created
+    except Exception as e:
+        logger.error("Ошибка ensure_telegram_sync_tables: %s", e)
+        return False
+
+
 def ensure_database_schema():
     """Обеспечивает актуальность схемы базы данных."""
     logger.info("Проверка схемы базы данных...")
@@ -831,6 +917,7 @@ def ensure_database_schema():
     ensure_product_sales_table()
     ensure_avito_market_daily_table()
     ensure_avito_cabinet_tables()
+    ensure_telegram_sync_tables()
 
     init_alembic_version_table()
 

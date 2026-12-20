@@ -104,6 +104,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         "max_used_products_list_message_ids": list(
             getattr(env_settings, "MAX_USED_PRODUCTS_LIST_MESSAGE_IDS", None) or []
         ),
+        "sync_dashboard_messages": {},
     },
     # Прайс в VK-канале (edit одного/нескольких сообщений по шаблону слотов).
     "vk_channel_price": {
@@ -448,6 +449,25 @@ class SettingsService:
     def get_used_products_list_message_ids(self) -> list:
         ids = _normalize_int_list(self.get_all().get("reports", {}).get("used_products_list_message_ids"))
         return ids or list(env_settings.USED_PRODUCTS_LIST_MESSAGE_IDS or [])
+
+    def get_sync_dashboard_message_id(self, chat_id: int) -> Optional[int]:
+        raw = (self.get_all().get("reports") or {}).get("sync_dashboard_messages") or {}
+        if not isinstance(raw, dict):
+            return None
+        value = raw.get(str(chat_id))
+        try:
+            return int(value) if value is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    def set_sync_dashboard_message_id(self, chat_id: int, message_id: Optional[int]) -> None:
+        current = dict((self.get_all().get("reports") or {}).get("sync_dashboard_messages") or {})
+        key = str(int(chat_id))
+        if message_id is None:
+            current.pop(key, None)
+        else:
+            current[key] = int(message_id)
+        self.update({"reports": {"sync_dashboard_messages": current}})
 
     def get_max_used_products_list_message_ids(self) -> list:
         ids = _normalize_str_list(

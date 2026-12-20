@@ -476,7 +476,9 @@ async def publish_post(
             success = await publish_post_to_vk(post_id, signature_enabled=signature_enabled)
         elif platform == "telegram":
             from app.workers.telegram.publisher import publish_post_to_telegram
-            success = await publish_post_to_telegram(post_id, signature_enabled=signature_enabled)
+            success = await publish_post_to_telegram(
+                post_id, signature_enabled=signature_enabled, force=True
+            )
         elif platform == "instagram":
             from app.workers.instagram.publisher import publish_post_to_instagram
             success = await publish_post_to_instagram(post_id)

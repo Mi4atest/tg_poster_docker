@@ -118,11 +118,20 @@ def _split_text_into_chunks(full_text: str, max_len: int = TELEGRAM_MESSAGE_MAX_
     return chunks
 
 
+async def build_used_products_channel_chunks() -> List[str]:
+    """Актуальные части каталога б/у для сообщений канала."""
+    products = await asyncio.to_thread(_get_used_products_from_db)
+    full_text = _build_full_text(products)
+    chunks = _split_text_into_chunks(full_text)
+    if not chunks:
+        chunks = [RESERVED_SLOT_TEXT]
+    return chunks
+
+
 async def update_used_products_list_in_channel(bot) -> bool:
     """
-    Обновляет сообщения в канале списком б/у товаров (тот же контент, что в кнопке «Список б/у товаров»),
-    с блоком «Новинки» (24 ч). Редактирует только существующие сообщения.
-    Возвращает True при успехе, False если не заданы ID сообщений или канал.
+    Ставит обновление каталога б/у в очередь Telegram и ждёт результат.
+    Редактирует только существующие сообщения.
     """
     TELEGRAM_CHANNEL_ID = get_settings_service().get_telegram_channel_id()
     USED_PRODUCTS_LIST_MESSAGE_IDS = get_settings_service().get_used_products_list_message_ids()
@@ -133,46 +142,11 @@ async def update_used_products_list_in_channel(bot) -> bool:
         logger.debug("USED_PRODUCTS_LIST: USED_PRODUCTS_LIST_MESSAGE_IDS not set, skip")
         return False
 
-    products = await asyncio.to_thread(_get_used_products_from_db)
-    full_text = _build_full_text(products)
-    chunks = _split_text_into_chunks(full_text)
-    if not chunks:
-        chunks = [RESERVED_SLOT_TEXT]
+    from app.services.telegram_sync_service import get_telegram_sync_service
 
-    message_ids = list(USED_PRODUCTS_LIST_MESSAGE_IDS)
-    chat_id = TELEGRAM_CHANNEL_ID
-    edited = 0
-
-    for i, chunk in enumerate(chunks):
-        if i >= len(message_ids):
-            break
-        mid = message_ids[i]
-        from app.bot.utils.telegram_edit import edit_message_text_safe
-
-        ok = await edit_message_text_safe(
-            bot,
-            chat_id=chat_id,
-            message_id=mid,
-            text=chunk,
-            parse_mode="HTML",
-            link_preview_disabled=True,
-        )
-        if ok:
-            edited += 1
-        else:
-            logger.warning("Could not edit used products list message %s", mid)
-
-    for j in range(len(chunks), len(message_ids)):
-        from app.bot.utils.telegram_edit import edit_message_text_safe
-
-        ok = await edit_message_text_safe(
-            bot,
-            chat_id=chat_id,
-            message_id=message_ids[j],
-            text=RESERVED_SLOT_TEXT,
-            parse_mode="HTML",
-        )
-        if not ok:
-            logger.warning("Could not clear used products list message %s", message_ids[j])
-
-    return edited > 0
+    service = get_telegram_sync_service()
+    if bot is not None:
+        service.start(bot)
+    job = await service.enqueue_used_catalog()
+    finished = await service.wait_job(job.id)
+    return bool(finished.ok)

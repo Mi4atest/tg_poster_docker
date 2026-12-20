@@ -15,6 +15,7 @@ from app.bot.handlers import (
     iphone_market_price,
     iphone_market_watchlist,
     evening_report,
+    telegram_sync,
     new_products_management,
     bulk_price_update,
     price_tags,
@@ -32,6 +33,7 @@ from app.services.price_sync_service import get_price_sync_service
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 # Initialize bot and dispatcher
 bot = Bot(token=TELEGRAM_BOT_TOKEN)
@@ -67,6 +69,7 @@ dp.include_router(new_products_management.router)
 dp.include_router(bulk_price_update.router)
 dp.include_router(price_tags.router)
 dp.include_router(settings.router)
+dp.include_router(telegram_sync.router)
 # schedule_post до post_management: цифровой ввод (940, 1005) не должен
 # перехватываться выбором поста по номеру во время планирования.
 dp.include_router(schedule_post.router)
@@ -97,6 +100,20 @@ async def main():
     await orchestrator.start_workers()
 
     get_price_sync_service().start(bot)
+    from app.services.telegram_sync_service import get_telegram_sync_service
+
+    tg_sync = get_telegram_sync_service()
+    tg_sync.start(bot)
+
+    async def _startup_reconcile() -> None:
+        try:
+            queued = await tg_sync.reconcile_used_posts()
+            if queued:
+                logger.info("Startup Telegram reconcile queued %s posts", queued)
+        except Exception:
+            logger.exception("Startup Telegram reconcile failed")
+
+    asyncio.create_task(_startup_reconcile(), name="telegram_startup_reconcile")
 
     # Автоматическое резервное копирование БД (расписание из «Настройки → Бэкап»)
     from app.services.backup_service import backup_scheduler_loop

@@ -20,6 +20,8 @@ from app.utils.time_msk import format_dashboard_ts_msk
 logger = logging.getLogger(__name__)
 
 LIST_REFRESH_DEBOUNCE_SEC = 20.0
+DASHBOARD_DEBOUNCE_SEC = 1.0
+DASHBOARD_RECENT_OK_LIMIT = 5
 TELEGRAM_TEXT_LIMIT = 4090
 _vk_publisher_singleton = None
 
@@ -45,6 +47,7 @@ class PlatformResult:
     instagram: Optional[bool] = None
     avito: Optional[bool] = None
     detail: Optional[str] = None
+    telegram_error: Optional[str] = None
 
 
 @dataclass
@@ -63,6 +66,8 @@ class PlatformSyncJob:
     status: JobStatus = JobStatus.QUEUED
     platforms: PlatformResult = field(default_factory=PlatformResult)
     attempt: int = 0
+    telegram_pending: bool = False
+    telegram_sync_id: Optional[int] = None
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     finished_at: Optional[datetime] = None
 
@@ -96,6 +101,10 @@ class ChatDashboard:
     pending_count: int = 0
     done_count: int = 0
     error_count: int = 0
+    wave_total: int = 0
+    wave_done: int = 0
+    wave_error: int = 0
+    last_text: str = ""
 
 
 class PriceSyncService:
@@ -111,9 +120,14 @@ class PriceSyncService:
         # Не ждём правку дашборда в критическом пути (иначе FloodWait 100–280с
         # блокирует ответ «Помечен недоступным» / смену цены).
         self._dash_refresh_tasks: Dict[int, asyncio.Task] = {}
+        self._dash_dirty: Dict[int, bool] = {}
+        self._dash_apply_locks: Dict[int, asyncio.Lock] = {}
 
     def start(self, bot: Bot) -> None:
         self._bot = bot
+        from app.services.telegram_sync_service import get_telegram_sync_service
+
+        get_telegram_sync_service().start(bot)
         if self._worker_task is None or self._worker_task.done():
             self._worker_task = asyncio.create_task(self._worker_loop(), name="platform_sync_worker")
             logger.info("PlatformSyncService worker started")
@@ -127,16 +141,23 @@ class PriceSyncService:
                 pass
         if self._list_debounce_task and not self._list_debounce_task.done():
             self._list_debounce_task.cancel()
+        from app.services.telegram_sync_service import get_telegram_sync_service
+
+        await get_telegram_sync_service().stop()
 
     def _schedule_dashboard_refresh(self, bot: Bot, chat_id: int) -> None:
-        """Обновить дашборд в фоне; предыдущий pending refresh для чата отменяется."""
+        """Обновить дашборд в фоне. Новый запрос не отменяет уже идущую правку."""
+        self._dash_dirty[chat_id] = True
         old = self._dash_refresh_tasks.get(chat_id)
         if old is not None and not old.done():
-            old.cancel()
+            return
 
         async def _run() -> None:
             try:
-                await self._refresh_dashboard(bot, chat_id)
+                while self._dash_dirty.get(chat_id):
+                    self._dash_dirty[chat_id] = False
+                    await asyncio.sleep(DASHBOARD_DEBOUNCE_SEC)
+                    await self._refresh_dashboard(bot, chat_id)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -153,7 +174,12 @@ class PriceSyncService:
     ) -> PlatformSyncJob:
         self.start(bot)
         dash = self._get_dashboard(job.chat_id)
+        if dash.pending_count <= 0:
+            dash.wave_total = 0
+            dash.wave_done = 0
+            dash.wave_error = 0
         dash.pending_count += 1
+        dash.wave_total += 1
         dash.jobs.appendleft(job)
         await self._queue.put(job)
         self._schedule_dashboard_refresh(bot, job.chat_id)
@@ -213,8 +239,25 @@ class PriceSyncService:
 
     def _get_dashboard(self, chat_id: int) -> ChatDashboard:
         if chat_id not in self._dashboards:
-            self._dashboards[chat_id] = ChatDashboard()
+            dash = ChatDashboard()
+            try:
+                from app.services.settings_service import get_settings_service
+
+                dash.message_id = get_settings_service().get_sync_dashboard_message_id(chat_id)
+            except Exception:
+                logger.debug("Could not restore dashboard message_id chat_id=%s", chat_id, exc_info=True)
+            self._dashboards[chat_id] = dash
         return self._dashboards[chat_id]
+
+    def _remember_dashboard_message(self, chat_id: int, message_id: Optional[int]) -> None:
+        dash = self._get_dashboard(chat_id)
+        dash.message_id = message_id
+        try:
+            from app.services.settings_service import get_settings_service
+
+            get_settings_service().set_sync_dashboard_message_id(chat_id, message_id)
+        except Exception:
+            logger.debug("Could not persist dashboard message_id chat_id=%s", chat_id, exc_info=True)
 
     async def _worker_loop(self) -> None:
         while True:
@@ -233,21 +276,74 @@ class PriceSyncService:
                 job.status = JobStatus.ERROR
                 job.platforms.detail = "Внутренняя ошибка"
             finally:
-                dash = self._get_dashboard(job.chat_id)
-                dash.pending_count = max(0, dash.pending_count - 1)
-                if job.status == JobStatus.OK:
-                    dash.done_count += 1
-                elif job.status in (JobStatus.ERROR, JobStatus.PARTIAL):
-                    dash.error_count += 1
-                job.finished_at = datetime.now(timezone.utc)
-                self._schedule_dashboard_refresh(bot, job.chat_id)
-                if job.refresh_used_list or job.refresh_availability_list or job.refresh_vk_channel_price:
-                    self._schedule_list_refresh(
-                        used=job.refresh_used_list,
-                        availability=job.refresh_availability_list,
-                        vk_price=job.refresh_vk_channel_price,
-                    )
+                if job.telegram_pending:
+                    self._schedule_dashboard_refresh(bot, job.chat_id)
+                    if job.refresh_used_list or job.refresh_availability_list or job.refresh_vk_channel_price:
+                        self._schedule_list_refresh(
+                            used=job.refresh_used_list,
+                            availability=job.refresh_availability_list,
+                            vk_price=job.refresh_vk_channel_price,
+                        )
+                    self._queue.task_done()
+                    continue
+                self._complete_platform_job(bot, job)
                 self._queue.task_done()
+
+    def _complete_platform_job(self, bot: Bot, job: PlatformSyncJob) -> None:
+        dash = self._get_dashboard(job.chat_id)
+        dash.pending_count = max(0, dash.pending_count - 1)
+        if job.status == JobStatus.OK:
+            dash.done_count += 1
+            dash.wave_done += 1
+        elif job.status in (JobStatus.ERROR, JobStatus.PARTIAL):
+            dash.error_count += 1
+            dash.wave_error += 1
+            dash.wave_done += 1
+        job.finished_at = datetime.now(timezone.utc)
+        self._schedule_dashboard_refresh(bot, job.chat_id)
+        if job.refresh_used_list or job.refresh_availability_list or job.refresh_vk_channel_price:
+            self._schedule_list_refresh(
+                used=job.refresh_used_list,
+                availability=job.refresh_availability_list,
+                vk_price=job.refresh_vk_channel_price,
+            )
+
+    def _find_job(self, chat_id: int, sync_job_id: str) -> Optional[PlatformSyncJob]:
+        dash = self._get_dashboard(chat_id)
+        for job in dash.jobs:
+            if job.job_id == sync_job_id:
+                return job
+        return None
+
+    async def on_telegram_job_waiting(self, tg_job, notice: dict) -> None:
+        chat_id = int(notice.get("chat_id") or 0)
+        sync_job_id = str(notice.get("sync_job_id") or "")
+        job = self._find_job(chat_id, sync_job_id)
+        if not job:
+            return
+        from app.services.telegram_sync_service import error_kind_label
+
+        job.status = JobStatus.RUNNING
+        job.platforms.detail = error_kind_label(tg_job.last_error_kind)
+        if self._bot is not None:
+            self._schedule_dashboard_refresh(self._bot, chat_id)
+
+    async def on_telegram_job_finished(self, tg_job, notice: dict) -> None:
+        chat_id = int(notice.get("chat_id") or 0)
+        sync_job_id = str(notice.get("sync_job_id") or "")
+        job = self._find_job(chat_id, sync_job_id)
+        if not job or not job.telegram_pending:
+            return
+        from app.services.telegram_sync_service import STATUS_DONE, error_kind_label
+
+        job.telegram_pending = False
+        job.platforms.telegram = tg_job.status == STATUS_DONE
+        if tg_job.status != STATUS_DONE:
+            job.platforms.telegram_error = error_kind_label(tg_job.last_error_kind)
+            job.platforms.detail = job.platforms.telegram_error
+        self._finalize_job_status(job)
+        if self._bot is not None:
+            self._complete_platform_job(self._bot, job)
 
     def _load_product_dict(self, product_id: int) -> Optional[dict]:
         from sqlalchemy import text
@@ -324,12 +420,11 @@ class PriceSyncService:
     async def _process_price_job(self, bot: Bot, job: PlatformSyncJob) -> None:
         job.status = JobStatus.RUNNING
         job.attempt += 1
-        await self._refresh_dashboard(bot, job.chat_id)
+        self._schedule_dashboard_refresh(bot, job.chat_id)
 
         from app.bot.handlers.product_management import (
             resolve_product_max_link,
             update_max_post_price,
-            update_telegram_post_price,
         )
 
         product_dict = self._load_product_dict(job.product_id)
@@ -390,18 +485,6 @@ class PriceSyncService:
         else:
             pr.avito = None
 
-        # Новые товары из подборок ВК не имеют отдельных постов в ТГ — только список наличия.
-        if is_new_product_branch(product_dict):
-            pr.telegram = None
-        elif product_dict.get("telegram_link"):
-            pr.telegram = await update_telegram_post_price(
-                product_dict["telegram_link"],
-                product_dict.get("price") or "",
-                job.formatted_price,
-            )
-        else:
-            pr.telegram = None
-
         max_link = resolve_product_max_link(product_dict)
         if max_link:
             pr.max_ = await update_max_post_price(
@@ -412,17 +495,33 @@ class PriceSyncService:
         else:
             pr.max_ = None
 
+        # Новые товары из подборок ВК не имеют отдельных постов в ТГ — только список наличия.
+        if is_new_product_branch(product_dict):
+            pr.telegram = None
+        elif product_dict.get("telegram_link"):
+            from app.services.telegram_sync_service import get_telegram_sync_service
+
+            job.telegram_pending = True
+            tg_job = await get_telegram_sync_service().enqueue_product_post(
+                int(job.product_id),
+                reason="price",
+                notify={"chat_id": job.chat_id, "sync_job_id": job.job_id},
+            )
+            job.telegram_sync_id = tg_job.id
+            return
+        else:
+            pr.telegram = None
+
         self._finalize_job_status(job)
 
     async def _process_unavailable_job(self, bot: Bot, job: PlatformSyncJob) -> None:
         job.status = JobStatus.RUNNING
         job.attempt += 1
-        await self._refresh_dashboard(bot, job.chat_id)
+        self._schedule_dashboard_refresh(bot, job.chat_id)
 
         from app.bot.handlers.product_management import (
             mark_instagram_post_unavailable,
             mark_max_post_unavailable,
-            mark_telegram_post_unavailable,
             mark_vk_post_unavailable,
             resolve_product_instagram_media_id,
             resolve_product_max_link,
@@ -495,11 +594,6 @@ class PriceSyncService:
         else:
             pr.avito = None
 
-        if job.mark_telegram_enabled and not is_new_product_branch(product_dict) and product_dict.get("telegram_link"):
-            pr.telegram = await mark_telegram_post_unavailable(product_dict["telegram_link"])
-        else:
-            pr.telegram = None
-
         max_link = resolve_product_max_link(product_dict)
         if job.mark_telegram_enabled and not is_new_product_branch(product_dict) and max_link:
             pr.max_ = await mark_max_post_unavailable(max_link)
@@ -511,6 +605,19 @@ class PriceSyncService:
             pr.instagram = await mark_instagram_post_unavailable(product_dict)
         else:
             pr.instagram = None
+
+        if job.mark_telegram_enabled and not is_new_product_branch(product_dict) and product_dict.get("telegram_link"):
+            from app.services.telegram_sync_service import get_telegram_sync_service
+
+            job.telegram_pending = True
+            tg_job = await get_telegram_sync_service().enqueue_product_post(
+                int(job.product_id),
+                reason="unavailable",
+                notify={"chat_id": job.chat_id, "sync_job_id": job.job_id},
+            )
+            job.telegram_sync_id = tg_job.id
+            return
+        pr.telegram = None
 
         self._finalize_job_status(job)
 
@@ -526,7 +633,7 @@ class PriceSyncService:
                 if pr.vk is False:
                     parts.append("ВК")
                 if pr.telegram is False:
-                    parts.append("ТГ")
+                    parts.append(pr.telegram_error or "ТГ")
                 if pr.max_ is False:
                     parts.append("Max")
                 if pr.instagram is False:
@@ -571,12 +678,10 @@ class PriceSyncService:
                 bot = self._bot
                 if bot is None and not do_vk and not do_used and not do_avail:
                     return
-                if do_used and bot is not None:
-                    from app.bot.utils.used_products_channel_updater import (
-                        update_used_products_list_in_channel,
-                    )
+                if do_used:
+                    from app.services.telegram_sync_service import get_telegram_sync_service
 
-                    await update_used_products_list_in_channel(bot)
+                    await get_telegram_sync_service().enqueue_used_catalog()
                 if do_used:
                     try:
                         from app.bot.utils.used_products_max_channel_updater import (
@@ -586,10 +691,10 @@ class PriceSyncService:
                         await update_used_products_list_in_max_channel()
                     except Exception:
                         logger.exception("Debounced Max used-products catalog refresh failed")
-                if do_avail and bot is not None:
-                    from app.bot.utils.channel_updater import update_availability_message
+                if do_avail:
+                    from app.services.telegram_sync_service import get_telegram_sync_service
 
-                    await update_availability_message(bot)
+                    await get_telegram_sync_service().enqueue_availability()
                 if do_avail:
                     try:
                         from app.workers.vk.wall_price_updater import update_vk_wall_price
@@ -619,93 +724,236 @@ class PriceSyncService:
 
         self._list_debounce_task = asyncio.create_task(_run(), name="platform_list_debounce")
 
-    def _running_hint(self, job: PlatformSyncJob) -> str:
-        if job.kind == SyncJobKind.UNAVAILABLE:
-            return "🚫 ВК · ТГ · IG · Max · Авито"
-        return "ВК · ТГ · IG · Max · Авито"
+    def _platform_progress(self, job: PlatformSyncJob) -> str:
+        labels = (
+            ("ВК", job.platforms.vk),
+            ("ТГ", job.platforms.telegram),
+            ("Max", job.platforms.max_),
+            ("IG", job.platforms.instagram),
+            ("Авито", job.platforms.avito),
+        )
+        parts: List[str] = []
+        for name, value in labels:
+            if value is True:
+                parts.append(f"{name}✓")
+            elif value is False:
+                parts.append(f"{name}✗")
+            elif job.telegram_pending and name == "ТГ":
+                parts.append("ТГ…")
+            elif job.status == JobStatus.RUNNING:
+                parts.append(name)
+        return " · ".join(parts)
 
     def _format_job_line(self, job: PlatformSyncJob) -> str:
         label = job.short_label()
+        kind = "снятие" if job.kind == SyncJobKind.UNAVAILABLE else "цена"
         if job.status == JobStatus.QUEUED:
-            return f"⏳ {label} — в очереди"
+            return f"⏳ {label} — {kind}, в очереди"
         if job.status == JobStatus.RUNNING:
-            return f"⏳ {label} — {self._running_hint(job)}"
+            progress = self._platform_progress(job)
+            extra = html.escape(job.platforms.detail) if job.telegram_pending and job.platforms.detail else progress
+            return f"⏳ {label} — {kind}: {extra or 'идёт синхронизация'}"
         if job.status == JobStatus.OK:
             ts = format_dashboard_ts_msk(job.finished_at or job.created_at)
-            return f"✅ {label} — всё OK ({ts})"
-        if job.status == JobStatus.PARTIAL:
-            detail = html.escape(job.platforms.detail or "частично")
-            ts = format_dashboard_ts_msk(job.finished_at or job.created_at)
-            return f"⚠️ {label} — {detail} ({ts})"
-        detail = html.escape(job.platforms.detail or "ошибка")
+            price = f" · {html.escape(job.formatted_price)}" if job.formatted_price else ""
+            return f"✅ {label}{price} — всё OK ({ts})"
+        detail = html.escape(job.platforms.detail or job.platforms.telegram_error or "ошибка")
         ts = format_dashboard_ts_msk(job.finished_at or job.created_at)
-        return f"❌ {label} — {detail} ({ts})"
+        mark = "⚠️" if job.status == JobStatus.PARTIAL else "❌"
+        return f"{mark} {label} — {detail} ({ts})"
 
     def render_dashboard_text(self, chat_id: int) -> str:
         dash = self._get_dashboard(chat_id)
         active = [j for j in dash.jobs if j.status in (JobStatus.QUEUED, JobStatus.RUNNING)]
-        recent_done = [
+        errors = [
             j
             for j in dash.jobs
-            if j.status in (JobStatus.OK, JobStatus.PARTIAL, JobStatus.ERROR)
+            if j.status in (JobStatus.PARTIAL, JobStatus.ERROR)
         ]
-
+        recent_ok = [j for j in dash.jobs if j.status == JobStatus.OK]
         queued = sum(1 for j in dash.jobs if j.status == JobStatus.QUEUED)
         running = sum(1 for j in dash.jobs if j.status == JobStatus.RUNNING)
         in_queue = queued + running
+        now_msk = format_dashboard_ts_msk(datetime.now(timezone.utc))
+
+        lines: List[str] = [
+            "📡 <b>Синхронизация площадок</b>",
+            f"Обновлено {now_msk}",
+        ]
+        if dash.wave_total >= 5:
+            lines.append(
+                f"Пакет: {dash.wave_done} из {dash.wave_total}"
+                + (f" · ошибки {dash.wave_error}" if dash.wave_error else "")
+            )
+        elif dash.wave_total > 0 and in_queue:
+            lines.append(f"В работе: {in_queue}")
+
+        if active:
+            lines.append("")
+            lines.append("<b>Сейчас</b>")
+            shown = 0
+            for job in active:
+                if shown >= 6:
+                    break
+                lines.append(self._format_job_line(job))
+                shown += 1
+            hidden = len(active) - shown
+            if hidden > 0:
+                lines.append(f"…ещё {hidden} в очереди")
+        elif not dash.jobs:
+            lines.append("")
+            lines.append("Пока нет операций синхронизации")
+
+        if errors:
+            lines.append("")
+            lines.append("<b>Ошибки</b>")
+            for job in errors[:8]:
+                lines.append(self._format_job_line(job))
+
+        if recent_ok:
+            lines.append("")
+            lines.append("<b>Готово недавно</b>")
+            for job in recent_ok[:DASHBOARD_RECENT_OK_LIMIT]:
+                lines.append(self._format_job_line(job))
+            hidden_ok = max(0, len(recent_ok) - DASHBOARD_RECENT_OK_LIMIT)
+            if hidden_ok:
+                lines.append(f"…ещё {hidden_ok} без ошибок")
+
+        tg_lines = self._telegram_queue_lines()
         footer = (
             f"В очереди: {in_queue} · Готово: {dash.done_count} · Ошибки: {dash.error_count}"
         )
-        footer_block = f"\n\n{footer}"
-        budget = TELEGRAM_TEXT_LIMIT - len(footer_block)
+        lines.append("")
+        lines.extend(tg_lines)
+        lines.append(footer)
+        text = "\n".join(lines)
+        if len(text) > TELEGRAM_TEXT_LIMIT:
+            text = text[: TELEGRAM_TEXT_LIMIT - 1] + "…"
+        return text
 
-        lines: List[str] = []
-        for job in active + recent_done:
-            line = self._format_job_line(job)
-            candidate = "\n".join(lines + [line]) if lines else line
-            if len(candidate) > budget:
-                break
-            lines.append(line)
+    def _telegram_queue_lines(self) -> List[str]:
+        from app.services.telegram_sync_service import error_kind_label, get_telegram_sync_service
 
-        if not lines:
-            lines.append("⏳ Пока нет операций синхронизации")
+        try:
+            stats = get_telegram_sync_service().queue_stats()
+        except Exception:
+            return ["Telegram: статус очереди недоступен"]
+        lines = []
+        pause = int(stats.get("pause_seconds") or 0)
+        next_at = stats.get("next_attempt_at")
+        if pause > 0:
+            lines.append(f"Telegram: пауза Flood, повтор через {pause} с")
+        elif next_at:
+            lines.append(f"Telegram: повтор после {next_at}")
+        pending = int(stats.get("pending") or 0) + int(stats.get("running") or 0)
+        waiting = int(stats.get("waiting") or 0)
+        failed = int(stats.get("failed") or 0)
+        lines.append(f"Очередь Telegram: {pending} · повтор: {waiting} · ошибки: {failed}")
+        used_state = "ожидает обновления" if stats.get("used_catalog_pending") else "актуально"
+        avail_state = "ожидает обновления" if stats.get("availability_pending") else "актуально"
+        lines.append(f"Каталог б/у: {used_state}")
+        lines.append(f"Прайс «Наличие»: {avail_state}")
+        for failed_job in list(stats.get("failed_jobs") or [])[:3]:
+            kind = error_kind_label(getattr(failed_job, "last_error_kind", None))
+            lines.append(f"⚠️ Telegram: {html.escape(kind)}")
+        return lines
 
-        return "\n".join(lines) + footer_block
+    def dashboard_keyboard(self):
+        from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-    async def _refresh_dashboard(self, bot: Bot, chat_id: int) -> None:
-        """Обновить «📡 Синхронизация площадок». Без ожидания FloodWait и без
-        шторма SendMessage при лимите — иначе блокируется UI снятия/цены."""
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="Повторить ошибки Telegram",
+                        callback_data="tg_sync_retry_failed",
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="Сверить канал с БД",
+                        callback_data="tg_sync_reconcile",
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="Обновить дашборд",
+                        callback_data="tg_sync_refresh_dashboard",
+                    )
+                ],
+            ]
+        )
+
+    async def apply_dashboard_text(self, bot: Bot, chat_id: int) -> tuple[bool, Optional[str], Optional[str]]:
+        """Правка дашборда в личном чате. Не ждёт очередь записи в канал."""
+        from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
+
         dash = self._get_dashboard(chat_id)
         text = self.render_dashboard_text(chat_id)
-        opts = {
-            "parse_mode": "HTML",
-            "link_preview_options": LinkPreviewOptions(is_disabled=True),
-        }
-        try:
-            if dash.message_id is None:
-                msg = await bot.send_message(chat_id=chat_id, text=text, **opts)
-                dash.message_id = msg.message_id
-                return
-            from app.bot.utils.telegram_edit import edit_message_text_safe
+        markup = self.dashboard_keyboard()
+        if text == dash.last_text and dash.message_id is not None:
+            return True, None, None
+        lock = self._dash_apply_locks.setdefault(chat_id, asyncio.Lock())
+        async with lock:
+            text = self.render_dashboard_text(chat_id)
+            if text == dash.last_text and dash.message_id is not None:
+                return True, None, None
+            try:
+                if dash.message_id is None:
+                    msg = await bot.send_message(
+                        chat_id=chat_id,
+                        text=text,
+                        parse_mode="HTML",
+                        reply_markup=markup,
+                        link_preview_options=LinkPreviewOptions(is_disabled=True),
+                    )
+                    self._remember_dashboard_message(chat_id, msg.message_id)
+                    dash.last_text = text
+                    return True, None, None
+                try:
+                    await bot.edit_message_text(
+                        chat_id=chat_id,
+                        message_id=dash.message_id,
+                        text=text,
+                        parse_mode="HTML",
+                        reply_markup=markup,
+                        link_preview_options=LinkPreviewOptions(is_disabled=True),
+                    )
+                except TelegramBadRequest as e:
+                    err = str(e).lower()
+                    if "message is not modified" in err:
+                        dash.last_text = text
+                        return True, None, None
+                    if "message to edit not found" in err or "message can't be edited" in err:
+                        self._remember_dashboard_message(chat_id, None)
+                        dash.last_text = ""
+                        msg = await bot.send_message(
+                            chat_id=chat_id,
+                            text=text,
+                            parse_mode="HTML",
+                            reply_markup=markup,
+                            link_preview_options=LinkPreviewOptions(is_disabled=True),
+                        )
+                        self._remember_dashboard_message(chat_id, msg.message_id)
+                        dash.last_text = text
+                        return True, None, None
+                    raise
+                dash.last_text = text
+                return True, None, None
+            except TelegramRetryAfter as e:
+                wait_sec = int(getattr(e, "retry_after", 1) or 1) + 1
+                logger.info("Dashboard flood chat_id=%s, retry in %ss", chat_id, wait_sec)
+                await asyncio.sleep(wait_sec)
+                self._schedule_dashboard_refresh(bot, chat_id)
+                return False, str(e), "flood"
+            except Exception as e:
+                logger.warning("Failed to refresh sync dashboard chat_id=%s: %s", chat_id, e)
+                return False, str(e), "other"
 
-            # max_attempts=1: при flood сразу выходим, не sleep(100–280с)
-            ok = await edit_message_text_safe(
-                bot,
-                chat_id=chat_id,
-                message_id=dash.message_id,
-                text=text,
-                parse_mode="HTML",
-                link_preview_disabled=True,
-                apply_rate_limit=False,
-                max_attempts=1,
-            )
-            # При flood/ошибке не шлём новое SendMessage — это снова бьёт в лимит.
-            if not ok:
-                logger.warning(
-                    "Sync dashboard edit skipped (flood/error) chat_id=%s msg=%s",
-                    chat_id,
-                    dash.message_id,
-                )
+    async def _refresh_dashboard(self, bot: Bot, chat_id: int) -> None:
+        """Обновить дашборд в личке, не блокируя очередь канала."""
+        try:
+            await self.apply_dashboard_text(bot, chat_id)
         except Exception as e:
             logger.warning(
                 "Failed to refresh sync dashboard chat_id=%s: %s", chat_id, e

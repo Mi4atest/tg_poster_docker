@@ -193,7 +193,9 @@ class PlatformWorker:
             if self.platform == "vk":
                 success = await publish_post_to_vk(post_id, signature_enabled=self.signature_enabled)
             elif self.platform == "telegram":
-                success = await publish_post_to_telegram(post_id, signature_enabled=self.signature_enabled)
+                success = await publish_post_to_telegram(
+                    post_id, signature_enabled=self.signature_enabled, force=False
+                )
             elif self.platform == "instagram":
                 success = await publish_post_to_instagram(post_id)
             elif self.platform == "max":

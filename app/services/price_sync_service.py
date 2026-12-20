@@ -569,7 +569,7 @@ class PriceSyncService:
                 self._list_debounce_vk_price = False
 
                 bot = self._bot
-                if bot is None and not do_vk and not do_used:
+                if bot is None and not do_vk and not do_used and not do_avail:
                     return
                 if do_used and bot is not None:
                     from app.bot.utils.used_products_channel_updater import (
@@ -590,6 +590,17 @@ class PriceSyncService:
                     from app.bot.utils.channel_updater import update_availability_message
 
                     await update_availability_message(bot)
+                if do_avail:
+                    try:
+                        from app.workers.vk.wall_price_updater import update_vk_wall_price
+
+                        ok, detail = await update_vk_wall_price()
+                        if ok:
+                            logger.info("Debounced VK wall price refresh: %s", detail)
+                        else:
+                            logger.warning("Debounced VK wall price refresh: %s", detail)
+                    except Exception:
+                        logger.exception("Debounced VK wall price refresh failed")
                 if do_vk:
                     from app.workers.vk.channel_price_updater import (
                         update_vk_channel_price_message,

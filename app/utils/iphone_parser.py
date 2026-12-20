@@ -182,6 +182,11 @@ IPHONE_MODELS = {
         "exclude": [],
         "variants": ["air"]
     },
+    "iPhone Duo": {
+        "keywords": ["iphone duo", "iphone duo "],
+        "exclude": [],
+        "variants": ["duo"]
+    },
     "iPhone SE 2020": {
         "keywords": ["iphone se 2020", "iphone se (2020)", "iphone se 2"],
         "exclude": ["se 2022", "se 3"],
@@ -366,6 +371,7 @@ def sort_models_for_display(models: List[str]) -> List[str]:
         "iPhone 17 Pro Max",
         "iPhone 18 Pro",
         "iPhone 18 Pro Max",
+        "iPhone Duo",
         "iPhone SE 2020",
         "iPhone SE 2022",
         "Другие"
@@ -558,6 +564,8 @@ def get_iphone_version_from_model(model_name: str) -> Optional[str]:
     if not model_name:
         return None
     ml = model_name.lower()
+    if "duo" in ml:
+        return "Duo"
     if "air" in ml:
         return "17"  # iPhone Air считаем в составе 17 для новых
     if "se" in ml:

@@ -24,7 +24,7 @@ _MEMORY_RE = re.compile(
     re.IGNORECASE,
 )
 _WATCH_SIZE_RE = re.compile(r"\b(40|41|42|44|45|46)\b")
-_COLOR_EMOJI = ["🟣", "🟢", "🔵", "⚪️", "⚫️", "🟠", "🟡", "🌸", "🔴", "⭐", "🔘", "💛", "🟤"]
+_COLOR_EMOJI = ["🟣", "🟢", "🔵", "⚪️", "⚫️", "⚪", "⚫", "🟠", "🟡", "🌸", "🔴", "⭐", "🔘", "💛", "🟤"]
 _STORAGE_ESIM_RE = re.compile(r"\(\s*esim\s*\)", re.IGNORECASE)
 _STORAGE_11_RE = re.compile(r"\(\s*1\s*\+\s*1\s*\)", re.IGNORECASE)
 _STORAGE_SIM_ESIM_RE = re.compile(r"\bsim\s*\+\s*esim\b", re.IGNORECASE)
@@ -126,6 +126,10 @@ def _extract_color(label: str) -> tuple[str, Optional[str]]:
         if em in label:
             cleaned = label.replace(em, " ")
             mapped = "🟡" if em == "💛" else em
+            if mapped == "⚫":
+                mapped = "⚫️"
+            elif mapped == "⚪":
+                mapped = "⚪️"
             return cleaned, mapped
     m_bronze = _DARK_BRONZE_RE.search(label)
     if m_bronze:
@@ -314,6 +318,8 @@ def _normalize_model_text(text: str) -> str:
 
     if s.lower() == "air":
         return "Air"
+    if s.lower() == "duo" or low.startswith("duo "):
+        return "Duo"
     # "Air 256" → Air
     air_m = re.match(r"^air\s+(\d+)", s, flags=re.IGNORECASE)
     if air_m:
@@ -329,7 +335,9 @@ def _detect_category(raw_label: str, model: str) -> str:
         return "airpods"
     if _WATCH_SE_RE.match(low.strip()) or _WATCH_SERIES_RE.match(low.strip()):
         return "watch"
-    if re.search(r"\b(air|\d+e|\d+)\b", model.lower()):
+    if re.search(r"\b(air|duo|\d+e|\d+)\b", model.lower()):
+        return "iphone"
+    if "duo" in low:
         return "iphone"
     return "other"
 

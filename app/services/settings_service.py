@@ -114,6 +114,13 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         "links_enabled": True,
         "template": None,
     },
+    # Закреплённый прайс на стене группы ВК: edit 7 дней, затем новый пост.
+    "vk_wall_price": {
+        "enabled": True,
+        "post_id": None,
+        "photo_attachment": None,
+        "footer": None,
+    },
     "backup": {
         # enabled управляет автоматическим бэкапом внутри приложения (без хостового cron)
         "enabled": bool(getattr(env_settings, "BACKUP_BOT_TOKEN", "")) and bool(getattr(env_settings, "BACKUP_CHAT_ID", "")),
@@ -507,6 +514,45 @@ class SettingsService:
 
     def set_vk_channel_price_links_enabled(self, enabled: bool) -> None:
         self.update({"vk_channel_price": {"links_enabled": bool(enabled)}})
+
+    def get_vk_wall_price_config(self) -> Dict[str, Any]:
+        data = dict(self.get_all().get("vk_wall_price") or {})
+        defaults = DEFAULT_SETTINGS["vk_wall_price"]
+        post_raw = data.get("post_id", defaults.get("post_id"))
+        try:
+            post_id = int(post_raw) if post_raw is not None and str(post_raw).strip() != "" else None
+        except (TypeError, ValueError):
+            post_id = None
+        photo = str(data.get("photo_attachment") or "").strip() or None
+        footer = data.get("footer")
+        if footer is not None:
+            footer = str(footer).strip() or None
+        return {
+            "enabled": bool(data.get("enabled", defaults.get("enabled", True))),
+            "post_id": post_id,
+            "photo_attachment": photo,
+            "footer": footer,
+        }
+
+    def set_vk_wall_price_binding(
+        self,
+        *,
+        post_id: Optional[int] = None,
+        photo_attachment: Optional[str] = None,
+        footer: Optional[str] = None,
+        enabled: Optional[bool] = None,
+    ) -> None:
+        patch: Dict[str, Any] = {}
+        if post_id is not None:
+            patch["post_id"] = int(post_id)
+        if photo_attachment is not None:
+            patch["photo_attachment"] = str(photo_attachment).strip() or None
+        if footer is not None:
+            patch["footer"] = str(footer).strip() or None
+        if enabled is not None:
+            patch["enabled"] = bool(enabled)
+        if patch:
+            self.update({"vk_wall_price": patch})
 
     # --- Контакты (единый источник телефона) ---
     def get_contact_phone(self) -> str:

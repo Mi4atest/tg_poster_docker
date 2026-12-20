@@ -192,6 +192,8 @@ def _parse_ipad_model(name: str) -> Optional[str]:
 
 def _iphone_model_display_label(version: str, model_key: str) -> str:
     mk = (model_key or "").lower()
+    if "duo" in mk:
+        return "Duo"
     if "air" in mk:
         return "Air"
     if "pro_max" in mk or "promax" in mk:

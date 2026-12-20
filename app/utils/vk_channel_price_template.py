@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -21,16 +21,22 @@ _SLOT_RE = re.compile(
 )
 _SECTION_META: Tuple[Tuple[str, str, str], ...] = (
     ("airpods", "🎧", "airpods"),
-    ("pencil", "✏️", "pencil"),
+    ("pencil", "✏", "pencil"),
     ("airtag", "🗺", "airtag"),
-    ("watch_se", "⌚️ Apple Watch SE", "watch"),
-    ("watch_11", "⌚️ Apple Watch 11", "watch"),
+    ("watch_se", "⌚ Apple Watch SE", "watch"),
+    ("watch_12", "⌚ Apple Watch 12", "watch"),
+    ("watch_11", "⌚ Apple Watch 11", "watch"),
     ("ipad", "📋 iPad", "ipad"),
     ("ipad_air", "📋 iPad Air", "ipad"),
+    ("macbook", "💻", "macbook"),
     ("tradein", "🔄", "tradein"),
-    ("rfb", "♻️", "rfb"),
+    ("rfb", "♻", "rfb"),
     ("iphone_new", "📱", "iphone"),
 )
+
+
+def _strip_vs(text: str) -> str:
+    return (text or "").replace("\ufe0f", "").replace("\ufe0e", "")
 
 DEFAULT_CANONICAL_PRICE = """\
 ● — в наличии, ○ — на заказ (1–4 дня)
@@ -213,6 +219,9 @@ class PriceSlot:
     size: Optional[str] = None
     condition: Optional[str] = None
     subgroup_title: Optional[str] = None
+    fallback_price: Optional[int] = None
+    fallback_in_stock: Optional[bool] = None
+    fallback_ot: bool = False
 
     def subgroup_key(self) -> tuple:
         """Ключ подгруппы без цвета (для общей цены)."""
@@ -272,7 +281,11 @@ class PriceTemplate:
     def from_dict(cls, data: Dict[str, Any]) -> "PriceTemplate":
         sections: List[PriceSection] = []
         for s in data.get("sections") or []:
-            slots = [PriceSlot(**slot) for slot in (s.get("slots") or [])]
+            known = {f.name for f in fields(PriceSlot)}
+            slots = [
+                PriceSlot(**{k: v for k, v in slot.items() if k in known})
+                for slot in (s.get("slots") or [])
+            ]
             sections.append(
                 PriceSection(
                     id=str(s.get("id") or ""),
@@ -286,16 +299,48 @@ class PriceTemplate:
 
 def _detect_section(line: str) -> Optional[Tuple[str, str, str]]:
     stripped = line.strip()
+    norm = _strip_vs(stripped)
+    low = norm.lower()
+    # Сначала ключевые слова: заголовки из ВК часто без variation selector.
+    if "airpods" in low:
+        return "airpods", stripped, "airpods"
+    if "pencil" in low:
+        return "pencil", stripped, "pencil"
+    if "airtag" in low or "air tag" in low:
+        return "airtag", stripped, "airtag"
+    if "watch" in low and "se" in low:
+        return "watch_se", stripped, "watch"
+    if "watch" in low and "12" in low:
+        return "watch_12", stripped, "watch"
+    if "watch" in low and "11" in low:
+        return "watch_11", stripped, "watch"
+    if "ipad air" in low:
+        return "ipad_air", stripped, "ipad"
+    if "ipad" in low:
+        return "ipad", stripped, "ipad"
+    if "macbook" in low or "макбук" in low:
+        return "macbook", stripped, "macbook"
+    if "обменк" in low:
+        return "tradein", stripped, "tradein"
+    if "rfb" in low or "восстановлен" in low:
+        return "rfb", stripped, "rfb"
+    if "iphone" in low and ("нов" in low or norm.startswith("📱") or "📱" in norm):
+        return "iphone_new", stripped, "iphone"
+
     for sid, needle, cat in _SECTION_META:
-        if needle in stripped or stripped.startswith(needle):
-            # Различаем iPad / iPad Air и Watch SE / Watch 11
-            if sid == "ipad" and "air" in stripped.lower():
+        needle_n = _strip_vs(needle)
+        if needle_n and (needle_n in norm or norm.startswith(needle_n)):
+            if sid == "ipad" and "air" in low:
                 continue
-            if sid == "ipad_air" and "air" not in stripped.lower():
+            if sid == "ipad_air" and "air" not in low:
                 continue
-            if sid == "watch_se" and "SE" not in stripped:
+            if sid == "watch_se" and "se" not in low:
                 continue
-            if sid == "watch_11" and "11" not in stripped:
+            if sid == "watch_11" and "11" not in low:
+                continue
+            if sid == "watch_12" and "12" not in low:
+                continue
+            if sid == "iphone_new" and "iphone" not in low:
                 continue
             return sid, stripped, cat
     return None
@@ -304,6 +349,21 @@ def _detect_section(line: str) -> Optional[Tuple[str, str, str]]:
 def _is_legend_line(line: str) -> bool:
     low = line.lower()
     return "в наличии" in low and ("на заказ" in low or "заказ" in low)
+
+
+def _is_footer_line(line: str) -> bool:
+    low = _strip_vs(line).lower()
+    if "указанные цены" in low:
+        return True
+    if "подписывайся" in low:
+        return True
+    if low.startswith("📍") or low.startswith("⏰"):
+        return True
+    if "гарантия" in low:
+        return True
+    if line.strip() and set(line.strip()) <= set("—–-―_"):
+        return True
+    return False
 
 
 def _is_marker_line(line: str) -> bool:
@@ -332,6 +392,8 @@ def _iphone_subgroup_context(title: str) -> Tuple[str, Optional[str]]:
     t = t.replace("16e", "16E").replace("17e", "17E")
     if t.lower() == "air":
         return "Air", storage
+    if t.lower() == "duo":
+        return "Duo", storage
     return t, storage
 
 
@@ -351,11 +413,16 @@ def _build_parse_label_for_slot(
         base = re.sub(r"^iphone\s+", "", lab, flags=re.IGNORECASE)
         return f"{base} RFB"
     if section_category == "watch":
-        if "watch" not in lab.lower() and not re.match(r"^(se|11)\b", lab, re.I):
-            # «42 мм, Black» в секции Watch 11
-            if "SE" in section_title:
+        if "watch" not in lab.lower() and not re.match(r"^(se|11|12)\b", lab, re.I):
+            # «42 мм, Black» в секции Watch 11/12
+            title_n = _strip_vs(section_title)
+            if "SE" in title_n:
                 return lab
+            if "12" in title_n:
+                return f"12 {lab}"
             return f"11 {lab}"
+        return lab
+    if section_category == "macbook":
         return lab
     if section_category == "iphone" and subgroup_title:
         model, storage = _iphone_subgroup_context(subgroup_title)
@@ -381,8 +448,10 @@ def _slot_from_parsed(
     if section_category in ("tradein", "rfb"):
         category = section_category
         condition = section_category
-    elif section_category in ("pencil", "airtag", "airpods", "watch", "ipad", "iphone"):
-        if parsed.category == "other" or (
+    elif section_category in ("pencil", "airtag", "airpods", "watch", "ipad", "iphone", "macbook"):
+        if section_category == "macbook":
+            category = "macbook"
+        elif parsed.category == "other" or (
             section_category == "iphone" and parsed.category == "iphone"
         ):
             category = section_category if section_category != "iphone" else parsed.category
@@ -405,6 +474,22 @@ def _slot_from_parsed(
     )
 
 
+def extract_price_list_footer(text: str) -> str:
+    """Достаёт подвал прайса, начиная с первой служебной строки."""
+    lines = (text or "").splitlines()
+    start: Optional[int] = None
+    for idx, raw in enumerate(lines):
+        if _is_footer_line(raw.strip()):
+            start = idx
+            break
+    if start is None:
+        return ""
+    footer_lines = [ln.rstrip() for ln in lines[start:]]
+    while footer_lines and not footer_lines[-1].strip():
+        footer_lines.pop()
+    return "\n".join(footer_lines).strip()
+
+
 def parse_price_list_template(text: str) -> PriceTemplate:
     """Парсит канонический текст прайса в структурированный шаблон."""
     sections: List[PriceSection] = []
@@ -417,6 +502,8 @@ def parse_price_list_template(text: str) -> PriceTemplate:
             continue
         if _is_legend_line(line):
             continue
+        if _is_footer_line(line):
+            break
 
         sec = _detect_section(line)
         if sec and not _is_marker_line(line):
@@ -468,6 +555,15 @@ def parse_price_list_template(text: str) -> PriceTemplate:
                     memory=parsed.memory,
                     storage=parsed.storage,
                 )
+            elif "12" in current.title and parsed.model in ("AW 12", "12"):
+                parsed = ParsedLabel(
+                    category="watch",
+                    model="AW 12",
+                    size=parsed.size,
+                    color=parsed.color,
+                    memory=parsed.memory,
+                    storage=parsed.storage,
+                )
 
         slot = _slot_from_parsed(
             label,
@@ -476,11 +572,19 @@ def parse_price_list_template(text: str) -> PriceTemplate:
             subgroup_title=subgroup_title,
         )
         # Override model for short iPhone subgroup slots if parse missed
-        if current.category == "iphone" and subgroup_title and not slot.model:
+        if current.category == "iphone" and subgroup_title and (
+            not slot.model or slot.category != "iphone"
+        ):
             model, storage = _iphone_subgroup_context(subgroup_title)
             slot.model = model
+            slot.category = "iphone"
             if storage and not slot.storage:
                 slot.storage = storage
+
+        price_raw = (m.group("price") or "").strip()
+        slot.fallback_price = int(price_raw) if price_raw.isdigit() else None
+        slot.fallback_in_stock = (m.group("marker") or "") in ("●", "✓", "◆", "•", "🟢")
+        slot.fallback_ot = bool(re.search(r"[—–\-]\s*от\s+\d+", line, flags=re.IGNORECASE))
 
         current.slots.append(slot)
 

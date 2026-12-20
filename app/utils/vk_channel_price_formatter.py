@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -50,6 +51,25 @@ SAFE_MESSAGE_BUDGET = 3800
 DEFAULT_MARKER_IN_STOCK = "●"
 DEFAULT_MARKER_ON_ORDER = "○"
 DEFAULT_LEGEND_TAIL = "в наличии, {on} — на заказ (1–4 дня)"
+DEFAULT_VK_WALL_FOOTER = """\
+Указанные цены являются ознакомительными.
+——————————————————————————————
+🍏 Гарантия 14 дней
+🍏 Перенесем все данные
+🍏 Кредит от 10 банков
+🍏 Наличными. Картой, QR +15%
+🍏 Доставка по запросу
+🍏 Trade-In на Apple
+——————————————————————————————
+📍 Мы находимся по адресу:
+Г. Киров, ул. Горького, 5А, ТРЦ «Джем Сити», 1 этаж («торговый остров» рядом с Palmoda).
+⏰ Работаем без выходных:
+с 10.00 до 22.00.
+
+📱 Подписывайся:
+🛒 Авито: vk.cc/cM9uve
+✈ Телеграм: vk.cc/cM9Hql
+💬 Max: vk.cc/cXNXq5"""
 
 
 @dataclass
@@ -77,6 +97,11 @@ def _product_key_extended(product: dict) -> Optional[ProductMatchKey]:
     airtag = _parse_airtag_model(name)
     if airtag:
         return ProductMatchKey(category="airtag", model=airtag)
+
+    if "macbook" in name_low or "макбук" in name_low:
+        mem = re.search(r"(\d+)\s*/\s*(\d+)", name_low)
+        model = f"MacBook {mem.group(1)}/{mem.group(2)}" if mem else "MacBook"
+        return ProductMatchKey(category="macbook", model=model)
 
     if "rfb" in name_low or collection.lower() == "rfb":
         details = parse_iphone_details(name)
@@ -121,6 +146,10 @@ def _product_key_extended(product: dict) -> Optional[ProductMatchKey]:
 
 
 def _slot_to_want(slot: PriceSlot) -> ProductMatchKey:
+    if slot.category == "macbook":
+        mem = re.search(r"(\d+)\s*/\s*(\d+)", slot.label or slot.model or "")
+        model = f"MacBook {mem.group(1)}/{mem.group(2)}" if mem else (slot.model or "MacBook")
+        return ProductMatchKey(category="macbook", model=model)
     return ProductMatchKey(
         category=slot.category,
         model=slot.model,
@@ -132,12 +161,12 @@ def _slot_to_want(slot: PriceSlot) -> ProductMatchKey:
 
 
 def _keys_match_channel(want: ProductMatchKey, have: ProductMatchKey) -> bool:
-    if want.category in ("tradein", "rfb", "pencil", "airtag"):
+    if want.category in ("tradein", "rfb", "pencil", "airtag", "macbook"):
         if want.category != have.category:
             return False
         if _normalize_model_for_match(want.model) != _normalize_model_for_match(have.model):
             return False
-        if want.category in ("pencil", "airtag"):
+        if want.category in ("pencil", "airtag", "macbook"):
             return True
         if want.memory and have.memory and want.memory != have.memory:
             return False
@@ -192,7 +221,7 @@ def fetch_channel_price_products() -> List[dict]:
                 out.append(d)
             continue
         key = _product_key_extended(d)
-        if key and key.category in ("tradein", "rfb", "pencil", "airtag"):
+        if key and key.category in ("tradein", "rfb", "pencil", "airtag", "macbook"):
             out.append(d)
     return out
 
@@ -250,6 +279,8 @@ class _SlotResolved:
     price_rub: Optional[int]
     in_stock: bool
     from_subgroup_price: bool = False
+    from_template_fallback: bool = False
+    prefix_ot: bool = False
     url: Optional[str] = None
 
 
@@ -346,6 +377,18 @@ def _match_slots(
                     price_rub = shared
                     from_sub = True
 
+            from_fallback = False
+            prefix_ot = bool(slot.fallback_ot)
+            # Нет карточки в БД: оставляем цену и маркер из последнего шаблона
+            # (Pencil / AirTag / MacBook и слоты «на заказ» без товара).
+            if best is None:
+                if price_rub is None and slot.fallback_price is not None:
+                    price_rub = slot.fallback_price
+                    from_fallback = True
+                if slot.fallback_in_stock is not None:
+                    in_stock = bool(slot.fallback_in_stock)
+                    from_fallback = True
+
             if best or price_rub is not None:
                 matched += 1
             else:
@@ -360,6 +403,8 @@ def _match_slots(
                     price_rub=price_rub,
                     in_stock=in_stock,
                     from_subgroup_price=from_sub,
+                    from_template_fallback=from_fallback,
+                    prefix_ot=prefix_ot,
                     url=url,
                 )
             )
@@ -459,7 +504,7 @@ def build_vk_channel_price(
                 current_sub = sub
             marker = ms if item.in_stock else mo
             if item.price_rub is not None:
-                line = f"{marker} {item.slot.label} — {_format_price_rub(item.price_rub)}"
+                line = f"{marker} {item.slot.label} — {_format_price_rub(item.price_rub, prefix_ot=item.prefix_ot)}"
             else:
                 line = f"{marker} {item.slot.label} —"
             out_lines.append(line)
@@ -540,7 +585,7 @@ def _split_by_sections(
             marker = ms if item.in_stock else mo
             if item.price_rub is not None:
                 chunk_lines.append(
-                    f"{marker} {item.slot.label} — {_format_price_rub(item.price_rub)}"
+                    f"{marker} {item.slot.label} — {_format_price_rub(item.price_rub, prefix_ot=item.prefix_ot)}"
                 )
             else:
                 chunk_lines.append(f"{marker} {item.slot.label} —")
@@ -700,7 +745,7 @@ def build_telegram_channel_price(
             else:
                 label_html = label_esc
             if item.price_rub is not None:
-                price_esc = _html_escape(_format_price_rub(item.price_rub))
+                price_esc = _html_escape(_format_price_rub(item.price_rub, prefix_ot=item.prefix_ot))
                 lines.append(f"{_html_escape(marker)} {label_html} — {price_esc}")
             else:
                 lines.append(f"{_html_escape(marker)} {label_html} —")
@@ -727,3 +772,78 @@ def build_telegram_channel_price(
         stats=stats,
         parts=parts,
     )
+
+
+def _resolve_vk_wall_footer(footer: Optional[str] = None) -> str:
+    if footer is not None:
+        return str(footer).strip()
+    try:
+        from app.services.settings_service import get_settings_service
+
+        stored = str(get_settings_service().get_vk_wall_price_config().get("footer") or "").strip()
+        if stored:
+            return stored
+    except Exception:
+        pass
+    return DEFAULT_VK_WALL_FOOTER
+
+
+def build_vk_wall_price(
+    *,
+    template: Optional[PriceTemplate] = None,
+    products: Optional[List[dict]] = None,
+    marker_in_stock: Optional[str] = None,
+    marker_on_order: Optional[str] = None,
+    footer: Optional[str] = None,
+    now: Optional[Any] = None,
+) -> RenderedPrice:
+    """Прайс для стены группы ВК: шапка с датой, слоты шаблона и подвал."""
+    from datetime import datetime, timedelta, timezone
+
+    tpl = template or load_active_template()
+    catalog = products if products is not None else fetch_channel_price_products()
+    ms, mo = _resolve_markers(marker_in_stock, marker_on_order)
+
+    section_data, stats = _match_slots(tpl, catalog)
+    for _, resolved in section_data:
+        _apply_subgroup_shared_prices(resolved)
+
+    msk = timezone(timedelta(hours=3))
+    stamp = now.astimezone(msk) if isinstance(now, datetime) else datetime.now(msk)
+    header = f"🍏Актуальный прайс новой техники Apple на {stamp.strftime('%d.%m.%Y')}🍏"
+    legend = f"{ms} — {DEFAULT_LEGEND_TAIL.format(on=mo)}"
+    out_lines: List[str] = [header, "", legend, ""]
+
+    for section, resolved in section_data:
+        out_lines.append(section.title)
+        out_lines.append("")
+        current_sub = None
+        for item in resolved:
+            sub = item.slot.subgroup_title
+            if sub and sub != current_sub:
+                if current_sub is not None:
+                    out_lines.append("")
+                out_lines.append(sub)
+                out_lines.append("")
+                current_sub = sub
+            marker = ms if item.in_stock else mo
+            if item.price_rub is not None:
+                line = f"{marker} {item.slot.label} — {_format_price_rub(item.price_rub, prefix_ot=item.prefix_ot)}"
+            else:
+                line = f"{marker} {item.slot.label} —"
+            out_lines.append(line)
+        out_lines.append("")
+
+    while out_lines and not out_lines[-1].strip():
+        out_lines.pop()
+
+    footer_text = _resolve_vk_wall_footer(footer)
+    if footer_text:
+        out_lines.extend(["", footer_text])
+
+    full_text = "\n".join(out_lines)
+    stats["char_len"] = len(full_text)
+    stats["utf16_len"] = _utf16_len(full_text)
+    stats["vk_wall"] = True
+    stats["footer"] = bool(footer_text)
+    return RenderedPrice(text=full_text, format_data=None, stats=stats, parts=[full_text])

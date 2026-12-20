@@ -1369,8 +1369,18 @@ def _build_reports_text() -> str:
         "Пример Max (если вставляете вручную): "
         "<code>mid.ffffbf41cd8a8a9701a010b89a821a2b, "
         "mid.ffffbf41cd8a8a9701a010b89d561a2b</code>\n\n"
-        "Бот только редактирует запомненные сообщения, новые посты в каталог сам не плодит."
+        "Бот только редактирует запомненные сообщения, новые посты в каталог сам не плодит.\n\n"
+        + _vk_wall_price_status_block()
     )
+
+
+def _vk_wall_price_status_block() -> str:
+    try:
+        from app.workers.vk.wall_price_updater import describe_vk_wall_price_status
+
+        return describe_vk_wall_price_status()
+    except Exception as exc:
+        return f"Автопрайс стены ВК: статус недоступен ({exc})"
 
 
 _REPORT_INT_FIELDS = {
@@ -1656,7 +1666,10 @@ def _build_vk_channel_price_text() -> str:
         f"Шаблон: {'свой (из настроек)' if has_tpl else 'файловый/канонический'}\n\n"
         "Задайте ID в «Отчёты и списки» → ID сообщений «Наличие» "
         "(например 11728,11729,11730,11731).\n"
-        "VK Channel через API редактировать нельзя — прайс там вручную."
+        "VK Channel через API редактировать нельзя — прайс там вручную.\n\n"
+        + _vk_wall_price_status_block()
+        + "\nПока закреп можно править, бот меняет тот же пост. "
+        "После 7 дней публикует новый с той же фотографией и удаляет старый."
     )
 
 
@@ -1761,7 +1774,10 @@ async def request_vk_price_template(callback: CallbackQuery, state: FSMContext):
 
 @router.message(SettingsState.waiting_for_vk_price_template)
 async def save_vk_price_template(message: Message, state: FSMContext):
-    from app.utils.vk_channel_price_template import parse_price_list_template
+    from app.utils.vk_channel_price_template import (
+        extract_price_list_footer,
+        parse_price_list_template,
+    )
 
     raw = (message.text or "").strip()
     svc = get_settings_service()
@@ -1775,6 +1791,9 @@ async def save_vk_price_template(message: Message, state: FSMContext):
         await message.answer("❌ Не удалось разобрать шаблон: нет секций/слотов.")
         return
     svc.set_vk_channel_price_template(tpl.to_dict())
+    footer = extract_price_list_footer(raw)
+    if footer:
+        svc.set_vk_wall_price_binding(footer=footer)
     await state.clear()
     await message.answer(
         f"✅ Шаблон сохранён: секций {len(tpl.sections)}, слотов {len(tpl.all_slots())}."

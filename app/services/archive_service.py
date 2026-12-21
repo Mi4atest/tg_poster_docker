@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any, Dict, List, NamedTuple, Optional
 
-from sqlalchemy import Date, cast, extract, func, or_
+from sqlalchemy import Date, cast, func, or_
 from sqlalchemy.orm import Session
 
 from app.api.models.post import Post
 from app.db.database import SessionLocal
+from app.utils.time_msk import (
+    msk_day_bounds_naive_utc,
+    msk_month_range_naive_utc,
+    msk_year_range_naive_utc,
+)
 
 POST_SEARCH_LIMIT_DEFAULT = 50
 POST_SEARCH_LIMIT_MAX = 100
@@ -36,14 +41,23 @@ def _iso(value) -> str | None:
     return value.isoformat() if value else None
 
 
+def _msk_created_date():
+    """Календарная дата created_at в Europe/Moscow (naive UTC в БД)."""
+    return cast(
+        func.timezone("Europe/Moscow", func.timezone("UTC", Post.created_at)),
+        Date,
+    )
+
+
 def query_archive_summary(db: Session) -> List[Dict[str, int]]:
-    """Counts per UTC day without loading post bodies."""
+    """Counts per Moscow calendar day without loading post bodies."""
+    msk_day = _msk_created_date()
     rows = (
         db.query(
-            cast(Post.created_at, Date).label("d"),
+            msk_day.label("d"),
             func.count(Post.id).label("cnt"),
         )
-        .group_by("d")
+        .group_by(msk_day)
         .all()
     )
     buckets: List[Dict[str, int]] = []
@@ -65,9 +79,8 @@ def query_archive_summary(db: Session) -> List[Dict[str, int]]:
 
 
 def query_archive_day(db: Session, year: int, month: int, day: int) -> List[Dict[str, Any]]:
-    """Minimal post list for one UTC day (index-friendly range filter)."""
-    start = datetime(year, month, day)
-    end = start + timedelta(days=1)
+    """Minimal post list for one Moscow calendar day (index-friendly range filter)."""
+    start, end = msk_day_bounds_naive_utc(datetime(year, month, day).date())
     rows = (
         db.query(
             Post.id,
@@ -75,10 +88,16 @@ def query_archive_day(db: Session, year: int, month: int, day: int) -> List[Dict
             Post.created_at,
             Post.photos,
             Post.videos,
+            Post.is_published_vk,
+            Post.is_published_telegram,
+            Post.is_published_instagram,
+            Post.is_published_max,
+            Post.is_published_avito,
             Post.published_vk_at,
             Post.published_telegram_at,
             Post.published_instagram_at,
             Post.published_max_at,
+            Post.published_avito_at,
         )
         .filter(Post.created_at >= start, Post.created_at < end)
         .order_by(Post.created_at.desc())
@@ -91,10 +110,16 @@ def query_archive_day(db: Session, year: int, month: int, day: int) -> List[Dict
             "created_at": _iso(row.created_at),
             "photos": row.photos or [],
             "videos": row.videos or [],
+            "is_published_vk": bool(row.is_published_vk),
+            "is_published_telegram": bool(row.is_published_telegram),
+            "is_published_instagram": bool(row.is_published_instagram),
+            "is_published_max": bool(row.is_published_max),
+            "is_published_avito": bool(row.is_published_avito),
             "published_vk_at": _iso(row.published_vk_at),
             "published_telegram_at": _iso(row.published_telegram_at),
             "published_instagram_at": _iso(row.published_instagram_at),
             "published_max_at": _iso(row.published_max_at),
+            "published_avito_at": _iso(row.published_avito_at),
         }
         for row in rows
     ]
@@ -210,12 +235,21 @@ def query_posts_search(
 
     if date_parts.is_date_search:
         date_query = db.query(*_SEARCH_COLUMNS)
-        if date_parts.year is not None:
-            date_query = date_query.filter(extract("year", Post.created_at) == date_parts.year)
-        if date_parts.month is not None:
-            date_query = date_query.filter(extract("month", Post.created_at) == date_parts.month)
-        if date_parts.day is not None:
-            date_query = date_query.filter(extract("day", Post.created_at) == date_parts.day)
+        start = end = None
+        if (
+            date_parts.year is not None
+            and date_parts.month is not None
+            and date_parts.day is not None
+        ):
+            start, end = msk_day_bounds_naive_utc(
+                datetime(date_parts.year, date_parts.month, date_parts.day).date()
+            )
+        elif date_parts.year is not None and date_parts.month is not None:
+            start, end = msk_month_range_naive_utc(date_parts.year, date_parts.month)
+        elif date_parts.year is not None:
+            start, end = msk_year_range_naive_utc(date_parts.year)
+        if start is not None and end is not None:
+            date_query = date_query.filter(Post.created_at >= start, Post.created_at < end)
 
         combined = text_query.union(date_query).subquery()
         rows = (

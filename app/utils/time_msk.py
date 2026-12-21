@@ -270,6 +270,39 @@ def parse_schedule_msk_to_naive_utc(
     return naive_utc
 
 
+def msk_day_bounds_naive_utc(day: date) -> tuple[datetime, datetime]:
+    """Начало и конец календарного дня МСК как naive UTC."""
+    start_msk = datetime(day.year, day.month, day.day, tzinfo=MSK)
+    end_msk = start_msk + timedelta(days=1)
+    return (
+        start_msk.astimezone(timezone.utc).replace(tzinfo=None),
+        end_msk.astimezone(timezone.utc).replace(tzinfo=None),
+    )
+
+
+def msk_month_range_naive_utc(year: int, month: int) -> tuple[datetime, datetime]:
+    """Начало и конец календарного месяца МСК как naive UTC."""
+    start_msk = datetime(year, month, 1, tzinfo=MSK)
+    if month == 12:
+        end_msk = datetime(year + 1, 1, 1, tzinfo=MSK)
+    else:
+        end_msk = datetime(year, month + 1, 1, tzinfo=MSK)
+    return (
+        start_msk.astimezone(timezone.utc).replace(tzinfo=None),
+        end_msk.astimezone(timezone.utc).replace(tzinfo=None),
+    )
+
+
+def msk_year_range_naive_utc(year: int) -> tuple[datetime, datetime]:
+    """Начало и конец календарного года МСК как naive UTC."""
+    start_msk = datetime(year, 1, 1, tzinfo=MSK)
+    end_msk = datetime(year + 1, 1, 1, tzinfo=MSK)
+    return (
+        start_msk.astimezone(timezone.utc).replace(tzinfo=None),
+        end_msk.astimezone(timezone.utc).replace(tzinfo=None),
+    )
+
+
 def msk_month_bounds_naive_utc(
     when: datetime | None = None,
 ) -> tuple[datetime, datetime, str]:

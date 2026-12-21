@@ -16,6 +16,7 @@ from app.bot.keyboards.post_edit_keyboard import (
 )
 from app.bot.utils.post_media import format_media_summary
 from app.utils.product_parser import extract_product_description, extract_product_name
+from app.utils.time_msk import format_status_date_msk, to_msk
 
 TEXT_PREVIEW_LEN = 120
 # Запас под HTML-обёртку и статусы площадок (лимит сообщения TG = 4096).
@@ -36,6 +37,14 @@ _ARCHIVE_PLATFORM_LABELS: dict[str, str] = {
     "telegram": "Telegram",
     "instagram": "Instagram",
     "max": "Max",
+    "avito": "Авито",
+}
+
+ARCHIVE_PLATFORM_SHORT_LABELS: dict[str, str] = {
+    "vk": "ВК",
+    "telegram": "ТГ",
+    "instagram": "IG",
+    "max": "MAX",
     "avito": "Авито",
 }
 
@@ -66,25 +75,68 @@ def format_platforms_column_html(platforms: list[str] | None) -> str:
     return "\n".join(lines)
 
 
+def _parse_post_dt(value: Any):
+    if not value:
+        return None
+    if hasattr(value, "strftime") and not isinstance(value, str):
+        return value
+    try:
+        from datetime import datetime
+
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+
+def _archive_created_line(post: dict) -> str:
+    created = _parse_post_dt(post.get("created_at"))
+    if not created:
+        return ""
+    return f"Создан: {html.escape(format_status_date_msk(created))} МСК"
+
+
 def _archive_platform_status_block(post: dict) -> str:
-    """Вертикальный блок статусов публикации для HTML-карточки Архива."""
+    """Компактные статусы публикации для HTML-карточки Архива."""
     rows = [
-        ("vk", "ВКонтакте", bool(post.get("is_published_vk"))),
-        ("telegram", "Telegram", bool(post.get("is_published_telegram"))),
-        ("instagram", "Instagram", bool(post.get("is_published_instagram"))),
-        ("max", "Max", bool(post.get("is_published_max"))),
-        ("avito", "Авито", bool(post.get("is_published_avito"))),
+        ("vk", bool(post.get("is_published_vk")), post.get("published_vk_at")),
+        ("telegram", bool(post.get("is_published_telegram")), post.get("published_telegram_at")),
+        ("instagram", bool(post.get("is_published_instagram")), post.get("published_instagram_at")),
+        ("max", bool(post.get("is_published_max")), post.get("published_max_at")),
+        ("avito", bool(post.get("is_published_avito")), post.get("published_avito_at")),
     ]
-    lines = ["Публикации:"]
-    for key, label, ok in rows:
+    lines: list[str] = []
+    for key, ok, published_at in rows:
         eid, alt = ARCHIVE_PLATFORM_CUSTOM_EMOJI[key]
         mark = "✅" if ok else "❌"
-        lines.append(f"{_tg_custom_emoji_html(eid, alt)} {mark} {html.escape(label)}")
-    # Сторис — без custom emoji (нет id в эксперименте)
+        label = ARCHIVE_PLATFORM_SHORT_LABELS[key]
+        bit = f"{_tg_custom_emoji_html(eid, alt)} {html.escape(label)} {mark}"
+        dt = _parse_post_dt(published_at)
+        if ok and dt:
+            bit += f" {to_msk(dt).strftime('%d.%m')}"
+        lines.append(bit)
     st_ok = bool(post.get("is_published_vk_story"))
-    st_mark = "✅" if st_ok else "❌"
-    lines.append(f"📱 {st_mark} Сторис")
+    lines.append(f"📱 Сторис {'✅' if st_ok else '❌'}")
+    links = _archive_platform_links(post)
+    if links:
+        lines.append(links)
     return "\n".join(lines)
+
+
+def _archive_platform_links(post: dict) -> str:
+    pairs = [
+        ("ВК", post.get("vk_post_link")),
+        ("Telegram", post.get("telegram_link")),
+        ("Instagram", post.get("instagram_link")),
+        ("Max", post.get("max_share_url") or post.get("max_link")),
+        ("Авито", post.get("avito_url")),
+    ]
+    bits: list[str] = []
+    for label, url in pairs:
+        href = (url or "").strip()
+        if not href:
+            continue
+        bits.append(f'<a href="{html.escape(href, quote=True)}">{html.escape(label)}</a>')
+    return " · ".join(bits)
 
 
 def _escape_md(text: str) -> str:
@@ -223,8 +275,18 @@ def format_archive_post_card(post: dict, *, success_prefix: str = "") -> str:
     description = (extract_product_description(text) or "").strip()
     price_line = _extract_price_line(text)
 
+    created_line = _archive_created_line(post)
+    status_block = _archive_platform_status_block(post)
     # Укладываемся в лимит сообщения: при переполнении режем описание.
-    overhead = 280 + len(post_name) + len(title) + len(price_line) + len(success_prefix or "")
+    overhead = (
+        360
+        + len(post_name)
+        + len(title)
+        + len(price_line)
+        + len(success_prefix or "")
+        + len(created_line)
+        + len(status_block)
+    )
     max_desc = max(200, ARCHIVE_CARD_TEXT_LIMIT - overhead)
     if len(description) > max_desc:
         description = description[: max_desc - 1].rstrip() + "…"
@@ -233,10 +295,14 @@ def format_archive_post_card(post: dict, *, success_prefix: str = "") -> str:
     if success_prefix:
         lines.append(html.escape(success_prefix))
         lines.append("")
-    lines.append(f"📝 {html.escape(post_name)}")
-    lines.append("")
+    if created_line:
+        lines.append(created_line)
+        lines.append("")
     if title:
         lines.append(f"<pre>{html.escape(title)}</pre>")
+        lines.append("")
+    else:
+        lines.append(f"📝 {html.escape(post_name)}")
         lines.append("")
     if price_line:
         lines.append(html.escape(price_line))
@@ -250,10 +316,9 @@ def format_archive_post_card(post: dict, *, success_prefix: str = "") -> str:
         lines.append(f"<pre>{html.escape(body)}</pre>")
         lines.append("")
 
-    lines.append(f"📷 {photo_count} фото")
-    lines.append(f"📹 {video_count} видео")
+    lines.append(f"📷 {photo_count} фото · 📹 {video_count} видео")
     lines.append("")
-    lines.append(_archive_platform_status_block(post))
+    lines.append(status_block)
     return "\n".join(lines)
 
 

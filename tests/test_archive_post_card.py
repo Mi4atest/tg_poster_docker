@@ -72,14 +72,34 @@ def test_format_archive_post_card_has_two_pre_blocks():
     assert "Работаем без выходных" in html
     assert "📷 6 фото" in html
     assert "📹 1 видео" in html
-    assert "Публикации:" in html
-    assert '<tg-emoji emoji-id="5463375215725671627">🙊</tg-emoji> ✅ ВКонтакте' in html
-    assert '<tg-emoji emoji-id="5426990524831642021">💬</tg-emoji> ✅ Telegram' in html
-    assert '<tg-emoji emoji-id="5348533850429470257">🌐</tg-emoji> ❌ Instagram' in html
-    assert '<tg-emoji emoji-id="5361632749063013291">📡</tg-emoji> ❌ Max' in html
-    assert '<tg-emoji emoji-id="5314707757453029689">🛍</tg-emoji> ❌ Авито' in html
-    assert "📱 ❌ Сторис" in html
+    assert "📝 iPhone 17 Pro Max 512Gb Deep Blue 9619" not in html
+    assert '<tg-emoji emoji-id="5463375215725671627">🙊</tg-emoji> ВК ✅' in html
+    assert '<tg-emoji emoji-id="5426990524831642021">💬</tg-emoji> ТГ ✅' in html
+    assert '<tg-emoji emoji-id="5348533850429470257">🌐</tg-emoji> IG ❌' in html
+    assert '<tg-emoji emoji-id="5361632749063013291">📡</tg-emoji> MAX ❌' in html
+    assert '<tg-emoji emoji-id="5314707757453029689">🛍</tg-emoji> Авито ❌' in html
+    assert "📱 Сторис ❌" in html
     assert "ВК: ✅, ТГ:" not in html
+
+
+def test_format_archive_post_card_created_msk_and_links():
+    post = {
+        "name": "iPhone 17 Pro Max 512Gb Deep Blue 9619",
+        "text": SAMPLE_POST_TEXT,
+        "photos": [],
+        "videos": [],
+        "created_at": "2026-12-20T12:59:00",
+        "is_published_vk": True,
+        "published_vk_at": "2026-12-20T13:10:00",
+        "vk_post_link": "https://vk.com/wall-1_2",
+        "telegram_link": "https://t.me/shop/10",
+        "is_published_telegram": True,
+    }
+    html = format_archive_post_card(post)
+    assert "Создан: 20.12.2026, 15:59 МСК" in html
+    assert "20.12" in html
+    assert '<a href="https://vk.com/wall-1_2">ВК</a>' in html
+    assert '<a href="https://t.me/shop/10">Telegram</a>' in html
 
 
 def test_format_post_card_for_user_archive_vs_drafts():

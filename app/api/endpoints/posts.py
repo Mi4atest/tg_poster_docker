@@ -217,7 +217,7 @@ def create_post(
 
 @router.get("/archive/summary")
 def get_archive_summary(db: Session = Depends(get_db)):
-    """Lightweight aggregate for archive tree: counts per (year, month, day) in UTC."""
+    """Lightweight aggregate for archive tree: counts per (year, month, day) in MSK."""
     from app.services.archive_service import query_archive_summary
 
     return {"buckets": query_archive_summary(db)}
@@ -225,7 +225,7 @@ def get_archive_summary(db: Session = Depends(get_db)):
 
 @router.get("/archive/day")
 def get_archive_day(year: int, month: int, day: int, db: Session = Depends(get_db)):
-    """Lightweight list of posts for a specific UTC day (no logs, no full text)."""
+    """Lightweight list of posts for a specific Moscow day (no logs, no full text)."""
     from app.services.archive_service import query_archive_day
 
     return {"posts": query_archive_day(db, year, month, day)}
@@ -330,6 +330,17 @@ def get_post_card(
                     is_published_instagram,
                     is_published_max,
                     is_published_avito,
+                    published_vk_at,
+                    published_telegram_at,
+                    published_instagram_at,
+                    published_max_at,
+                    published_avito_at,
+                    telegram_link,
+                    vk_post_link,
+                    instagram_link,
+                    max_link,
+                    max_share_url,
+                    avito_url,
                     name,
                     EXISTS (
                         SELECT 1 FROM stories s

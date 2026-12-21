@@ -22,6 +22,18 @@ from app.bot.keyboards.post_edit_keyboard import (
     get_edit_photo_manage_keyboard,
     get_edit_video_manage_keyboard,
 )
+from app.bot.utils.archive_list_formatter import (
+    ARCHIVE_DAY_PER_PAGE,
+    archive_nav_row,
+    archive_post_button_label,
+    clamp_archive_page,
+    day_page_callback,
+    format_archive_day_html,
+    format_archive_today_html,
+    month_genitive,
+    month_title,
+    today_page_callback,
+)
 from app.bot.utils.post_edit_flow import (
     ARCHIVE_CARD_TEXT_LIMIT,
     edit_draft_from_data,
@@ -32,6 +44,7 @@ from app.bot.utils.post_edit_flow import (
     show_edit_panel,
     show_edit_text_prompt,
 )
+from app.utils.time_msk import msk_now
 from app.bot.utils.post_media import collect_album_media, format_media_summary
 from app.bot.utils.media_fill import (
     clear_media_fill,
@@ -324,7 +337,7 @@ async def get_archive_summary_api():
 
 
 async def get_archive_day_api(year: int, month: int, day: int):
-    """Fetch lightweight list of posts for a specific UTC day via run_db."""
+    """Fetch lightweight list of posts for a specific Moscow day via run_db."""
     from app.db.database import run_db
     from app.services.archive_service import fetch_archive_day
 
@@ -675,7 +688,63 @@ def _fmt_date(value, fmt: str) -> str:
     return "—"
 
 
-async def _show_archived_posts_fast(message: Message, year=None, month=None, day=None, user_id: Optional[int] = None):
+def _rows_to_keyboard(rows: list) -> InlineKeyboardMarkup:
+    buttons = []
+    for row in rows:
+        buttons.append(
+            [
+                item
+                if isinstance(item, InlineKeyboardButton)
+                else InlineKeyboardButton(text=item[0], callback_data=item[1])
+                for item in row
+            ]
+        )
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def _append_archive_post_buttons(rows: list, posts: list, page: int) -> None:
+    page = clamp_archive_page(page, len(posts))
+    start = page * ARCHIVE_DAY_PER_PAGE
+    chunk = posts[start : start + ARCHIVE_DAY_PER_PAGE]
+    for offset, post in enumerate(chunk):
+        index = start + offset + 1
+        rows.append(
+            [(
+                archive_post_button_label(post, index),
+                f"view_post_{post.get('id')}",
+            )]
+        )
+
+
+async def _edit_archive_html(message: Message, text: str, keyboard: InlineKeyboardMarkup, fallback_text: str) -> None:
+    try:
+        await message.edit_text(text, reply_markup=keyboard, parse_mode="HTML")
+        return
+    except TelegramBadRequest as exc:
+        err = str(exc).upper()
+        if "MESSAGE IS NOT MODIFIED" in err:
+            return
+        if fallback_text and fallback_text != text and (
+            "EMOJI" in err or "ENTITY" in err or "DOCUMENT" in err
+        ):
+            try:
+                await message.edit_text(fallback_text, reply_markup=keyboard, parse_mode="HTML")
+                return
+            except TelegramBadRequest as fallback_exc:
+                if "MESSAGE IS NOT MODIFIED" in str(fallback_exc).upper():
+                    return
+                raise
+        raise
+
+
+async def _show_archived_posts_fast(
+    message: Message,
+    year=None,
+    month=None,
+    day=None,
+    user_id: Optional[int] = None,
+    page: int = 0,
+):
     """Render archive screens using lightweight summary + per-day endpoints."""
     # Get aggregate counts (one cheap SQL on the API side)
     buckets = await get_archive_summary_api()
@@ -690,95 +759,106 @@ async def _show_archived_posts_fast(message: Message, year=None, month=None, day
         month_counts[(y, m)] = month_counts.get((y, m), 0) + c
         day_counts[(y, m, d)] = day_counts.get((y, m, d), 0) + c
 
+    today = msk_now().date()
     if not year_counts and day is None:
         buttons = [[InlineKeyboardButton(text="🏠 Вернуться в главное меню", callback_data="back_to_main")]]
         await message.edit_text("📭 Архив пуст.", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
         return
 
-    today = datetime.now().date()
     buttons: list = []
+    parse_html = False
+    fallback_text = ""
+    today_posts: list = []
+    day_posts: list = []
 
     if year is None:
         # Root level: today's posts (lightweight) + year buttons
-        response_text = "📁 Архив постов:\n\n"
-
-        today_posts = await get_archive_day_api(today.year, today.month, today.day)
-        if today_posts:
-            response_text += f"📅 Сегодня ({today.strftime('%d.%m.%Y')}):\n\n"
-            for i, post in enumerate(today_posts, 1):
-                post_name = post.get("name") or "Без названия"
-                photos = post.get("photos") or []
-                videos = post.get("videos") or []
-                photo_count = len(photos) if isinstance(photos, list) else 0
-                video_count = len(videos) if isinstance(videos, list) else 0
-                response_text += f"{i}. {post_name}\n"
-                response_text += f"   Медиа: {photo_count}📷 {video_count}📹\n\n"
-                button_text = f"{i}. {post_name[:30]}{'...' if len(post_name) > 30 else ''}"
-                buttons.append([InlineKeyboardButton(text=button_text, callback_data=f"view_post_{post.get('id')}")])
-            response_text += "📂 Архив по годам:\n\n"
-
-        # Year buttons (skip current year if all its posts are 'today')
+        today_posts = await get_archive_day_api(today.year, today.month, today.day) or []
+        page = clamp_archive_page(page, len(today_posts))
         years_sorted = sorted(year_counts.keys(), reverse=True)
+        year_buttons = []
         for y in years_sorted:
             cnt = year_counts[y]
             if y == today.year and today_posts:
                 cnt -= len(today_posts)
                 if cnt <= 0:
                     continue
-            buttons.append([InlineKeyboardButton(
+            year_buttons.append([InlineKeyboardButton(
                 text=f"📅 {y} ({cnt} постов)",
                 callback_data=f"archive_year_{y}",
             )])
 
+        if today_posts:
+            parse_html = True
+            today_label = today.strftime("%d.%m.%Y")
+            response_text = format_archive_today_html(
+                today_posts,
+                today_label=today_label,
+                page=page,
+                years_follow=bool(year_buttons),
+            )
+            fallback_text = format_archive_today_html(
+                today_posts,
+                today_label=today_label,
+                page=page,
+                years_follow=bool(year_buttons),
+                custom_emoji=False,
+            )
+            _append_archive_post_buttons(buttons, today_posts, page)
+            nav = archive_nav_row(
+                page=page,
+                total_items=len(today_posts),
+                prev_cb=today_page_callback(page - 1),
+                next_cb=today_page_callback(page + 1),
+            )
+            if nav:
+                buttons.append(nav)
+        else:
+            response_text = "📁 Архив постов:"
+        buttons.extend(year_buttons)
+
     elif month is None:
-        response_text = f"📁 Архив постов за {year} год:\n\n"
+        response_text = f"📁 Архив постов за {year} год:"
         months = sorted({m for (y, m) in month_counts.keys() if y == year}, reverse=True)
         for m in months:
             cnt = month_counts[(year, m)]
             buttons.append([InlineKeyboardButton(
-                text=f"📅 {_RU_MONTH_NOM.get(m, str(m))} ({cnt} постов)",
+                text=f"📅 {month_title(m)} ({cnt} постов)",
                 callback_data=f"archive_month_{year}_{m}",
             )])
         buttons.append([InlineKeyboardButton(text="⬅️ Назад к годам", callback_data="archive_root")])
 
     elif day is None:
-        month_gen = _RU_MONTH_GEN.get(month, str(month))
-        response_text = f"📁 Архив постов за {month_gen} {year} года:\n\n"
+        month_gen = month_genitive(month)
+        response_text = f"📁 Архив постов за {month_gen} {year} года:"
         days = sorted({d for (y, m, d) in day_counts.keys() if y == year and m == month}, reverse=True)
         for d in days:
             cnt = day_counts[(year, month, d)]
             buttons.append([InlineKeyboardButton(
                 text=f"📅 {d} {month_gen} ({cnt} постов)",
-                callback_data=f"archive_day_{year}_{month}_{d}",
+                callback_data=day_page_callback(year, month, d, 0),
             )])
         buttons.append([InlineKeyboardButton(text="⬅️ Назад к месяцам", callback_data=f"archive_year_{year}")])
 
     else:
-        month_gen = _RU_MONTH_GEN.get(month, str(month))
-        response_text = f"📁 Архив постов за {day} {month_gen} {year} года:\n\n"
-        day_posts = await get_archive_day_api(year, month, day)
-        for i, post in enumerate(day_posts, 1):
-            post_name = post.get("name") or "Без названия"
-            created_at_str = post.get("created_at")
-            try:
-                created_at = datetime.fromisoformat(created_at_str.replace("Z", "+00:00")) if created_at_str else None
-            except Exception:
-                created_at = None
-            photos = post.get("photos") or []
-            videos = post.get("videos") or []
-            photo_count = len(photos) if isinstance(photos, list) else 0
-            video_count = len(videos) if isinstance(videos, list) else 0
-            vk_date = _fmt_date(post.get("published_vk_at"), "%d.%m.%Y")
-            tg_date = _fmt_date(post.get("published_telegram_at"), "%d.%m.%Y")
-            ig_date = _fmt_date(post.get("published_instagram_at"), "%d.%m.%Y")
-            max_date = _fmt_date(post.get("published_max_at"), "%d.%m.%Y")
-            response_text += f"{i}. {post_name}\n"
-            if created_at:
-                response_text += f"   Создан: {created_at.strftime('%H:%M')}\n"
-            response_text += f"   Медиа: {photo_count}📷 {video_count}📹\n"
-            response_text += f"   Опубликован: ВК ({vk_date}), ТГ ({tg_date}), IG ({ig_date}), MAX ({max_date})\n\n"
-            button_text = f"{i}. {post_name[:30]}{'...' if len(post_name) > 30 else ''}"
-            buttons.append([InlineKeyboardButton(text=button_text, callback_data=f"view_post_{post.get('id')}")])
+        parse_html = True
+        day_posts = await get_archive_day_api(year, month, day) or []
+        page = clamp_archive_page(page, len(day_posts))
+        response_text = format_archive_day_html(
+            day_posts, day=day, month=month, year=year, page=page
+        )
+        fallback_text = format_archive_day_html(
+            day_posts, day=day, month=month, year=year, page=page, custom_emoji=False
+        )
+        _append_archive_post_buttons(buttons, day_posts, page)
+        nav = archive_nav_row(
+            page=page,
+            total_items=len(day_posts),
+            prev_cb=day_page_callback(year, month, day, page - 1),
+            next_cb=day_page_callback(year, month, day, page + 1),
+        )
+        if nav:
+            buttons.append(nav)
         buttons.append([InlineKeyboardButton(text="⬅️ Назад к дням", callback_data=f"archive_month_{year}_{month}")])
 
     buttons.append([InlineKeyboardButton(text="🔍 Поиск", callback_data="search_posts")])
@@ -795,7 +875,7 @@ async def _show_archived_posts_fast(message: Message, year=None, month=None, day
         if resolved_user_id not in message.bot.user_data:
             message.bot.user_data[resolved_user_id] = {}
         message.bot.user_data[resolved_user_id]["archive_state"] = {
-            "year": year, "month": month, "day": day,
+            "year": year, "month": month, "day": day, "page": page if (day is not None or year is None) else 0,
         }
         # Mark that the user is currently inside the archive flow so that the
         # post-detail keyboard shows "⬅️ Назад к архиву" even on the root level
@@ -803,21 +883,28 @@ async def _show_archived_posts_fast(message: Message, year=None, month=None, day
         message.bot.user_data[resolved_user_id]["in_archive"] = True
         # Browse-by-date is not search: back from a card must return to archive.
         _clear_post_search_context(message.bot.user_data[resolved_user_id])
-        if day is not None:
-            posts_to_store = day_posts if "day_posts" in locals() else []
+        posts_to_store = day_posts if day is not None else (today_posts if year is None else [])
+        if posts_to_store:
             message.bot.user_data[resolved_user_id].update(
                 {f"post_{i}": p.get("id") for i, p in enumerate(posts_to_store, 1)}
             )
-        elif year is None and "today_posts" in locals() and today_posts:
-            message.bot.user_data[resolved_user_id].update(
-                {f"post_{i}": p.get("id") for i, p in enumerate(today_posts, 1)}
-            )
 
-    keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
-    await message.edit_text(response_text, reply_markup=keyboard)
+    keyboard = _rows_to_keyboard(buttons)
+    if parse_html:
+        await _edit_archive_html(message, response_text, keyboard, fallback_text)
+    else:
+        await message.edit_text(response_text, reply_markup=keyboard)
 
 
-async def show_archived_posts(message: Message, year=None, month=None, day=None, search_results=None, user_id: Optional[int] = None):
+async def show_archived_posts(
+    message: Message,
+    year=None,
+    month=None,
+    day=None,
+    search_results=None,
+    user_id: Optional[int] = None,
+    page: int = 0,
+):
     """Show archived posts with date-based navigation.
 
     Args:
@@ -826,12 +913,15 @@ async def show_archived_posts(message: Message, year=None, month=None, day=None,
         month: Optional month to filter posts (requires year)
         day: Optional day to filter posts (requires year and month)
         search_results: Optional list of posts from search
+        page: Страница списка дня / «сегодня»
     """
     try:
         # FAST PATH: when not showing search results, use lightweight archive endpoints
         # (aggregate counts + per-day list) instead of pulling the full posts list.
         if search_results is None:
-            await _show_archived_posts_fast(message, year=year, month=month, day=day, user_id=user_id)
+            await _show_archived_posts_fast(
+                message, year=year, month=month, day=day, user_id=user_id, page=page
+            )
             return
 
         # Search-results branch keeps the legacy behaviour (full posts already passed in).
@@ -1253,6 +1343,7 @@ async def view_post_callback(callback: CallbackQuery):
         response_text,
         reply_markup=post_actions_kb_for_user(user_data, post=post),
         parse_mode=parse_mode,
+        disable_web_page_preview=True,
     )
 
 # Оставляем для обратной совместимости
@@ -1298,6 +1389,7 @@ async def process_post_selection(message: Message, state: FSMContext):
         response_text,
         reply_markup=_post_actions_kb(message.bot, message.from_user.id, post=post),
         parse_mode=parse_mode,
+        disable_web_page_preview=True,
     )
 
 @router.callback_query(F.data == "publish_vk")
@@ -1866,6 +1958,7 @@ async def back_to_post(callback: CallbackQuery):
             response_text,
             reply_markup=kb,
             parse_mode=parse_mode,
+            disable_web_page_preview=True,
         )
         return
 
@@ -1874,12 +1967,14 @@ async def back_to_post(callback: CallbackQuery):
             response_text,
             reply_markup=kb,
             parse_mode=parse_mode,
+            disable_web_page_preview=True,
         )
     except TelegramBadRequest:
         await callback.message.answer(
             response_text,
             reply_markup=kb,
             parse_mode=parse_mode,
+            disable_web_page_preview=True,
         )
 
 
@@ -2648,7 +2743,21 @@ async def archive_root(callback: CallbackQuery):
     ud = _user_data_for(callback.bot, callback.from_user.id)
     _clear_post_search_context(ud)
     await callback.message.edit_text("⏳ Загружаю архив постов...")
-    await show_archived_posts(callback.message, user_id=callback.from_user.id)
+    await show_archived_posts(callback.message, user_id=callback.from_user.id, page=0)
+
+
+@router.callback_query(F.data.startswith("archive_today_"))
+async def archive_today_page(callback: CallbackQuery):
+    """Пагинация постов за сегодня на корне архива."""
+    await callback.answer()
+    ud = _user_data_for(callback.bot, callback.from_user.id)
+    _clear_post_search_context(ud)
+    try:
+        page = int(callback.data.replace("archive_today_", ""))
+    except ValueError:
+        page = 0
+    await callback.message.edit_text("⏳ Загружаю архив постов...")
+    await show_archived_posts(callback.message, user_id=callback.from_user.id, page=page)
 
 
 @router.callback_query(lambda c: c.data and c.data.startswith("archive_year_"))
@@ -2688,12 +2797,18 @@ async def archive_day(callback: CallbackQuery):
     year = int(parts[0])
     month = int(parts[1])
     day = int(parts[2])
+    page = int(parts[3]) if len(parts) > 3 else 0
     month_name = _RU_MONTH_GEN.get(month, str(month))
     await callback.message.edit_text(
         f"⏳ Загружаю архив постов за {day} {month_name} {year} года..."
     )
     await show_archived_posts(
-        callback.message, year=year, month=month, day=day, user_id=callback.from_user.id
+        callback.message,
+        year=year,
+        month=month,
+        day=day,
+        user_id=callback.from_user.id,
+        page=page,
     )
 
 
@@ -2717,6 +2832,7 @@ async def back_to_archive(callback: CallbackQuery):
     year = archive_state.get("year")
     month = archive_state.get("month")
     day = archive_state.get("day")
+    page = int(archive_state.get("page") or 0)
 
     if day is not None:
         await callback.message.edit_text("⏳ Возвращаюсь к постам за день...")
@@ -2728,7 +2844,7 @@ async def back_to_archive(callback: CallbackQuery):
         await callback.message.edit_text("⏳ Возвращаюсь к архиву...")
 
     await show_archived_posts(
-        callback.message, year=year, month=month, day=day, user_id=user_id
+        callback.message, year=year, month=month, day=day, user_id=user_id, page=page
     )
 
 
@@ -2924,6 +3040,7 @@ async def edit_cancel(callback: CallbackQuery, state: FSMContext):
             body,
             reply_markup=_post_actions_kb(callback.bot, callback.from_user.id, post=post),
             parse_mode=parse_mode,
+            disable_web_page_preview=True,
         )
     await callback.answer()
 
@@ -2958,6 +3075,7 @@ async def edit_save(callback: CallbackQuery, state: FSMContext):
             await callback.message.edit_text(
                 body,
                 parse_mode=parse_mode,
+                disable_web_page_preview=True,
                 reply_markup=_post_actions_kb(callback.bot, callback.from_user.id, post=updated_post),
             )
         else:

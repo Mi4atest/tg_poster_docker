@@ -9,7 +9,6 @@ from typing import Any, Optional
 
 from app.bot.utils.post_edit_flow import (
     ARCHIVE_PLATFORM_CUSTOM_EMOJI,
-    ARCHIVE_PLATFORM_SHORT_LABELS,
     tg_custom_emoji_html,
 )
 from app.utils.time_msk import MSK_MONTH_GENITIVE, MSK_MONTH_NAMES, to_msk
@@ -72,29 +71,23 @@ def _parse_dt(value: Any) -> Optional[datetime]:
         return None
 
 
-def _media_counts(post: dict) -> tuple[int, int]:
-    photos = post.get("photos") or []
-    videos = post.get("videos") or []
-    photo_count = len(photos) if isinstance(photos, list) else 0
-    video_count = len(videos) if isinstance(videos, list) else 0
-    return photo_count, video_count
-
-
 def _platform_published(post: dict, flag_key: str, at_key: str) -> bool:
     if post.get(flag_key):
         return True
     return bool(post.get(at_key))
 
 
-def _platform_mark(key: str, published: bool, *, custom_emoji: bool) -> str:
-    mark = "✅" if published else "❌"
-    label = html.escape(ARCHIVE_PLATFORM_SHORT_LABELS[key])
-    if custom_emoji:
-        eid, alt = ARCHIVE_PLATFORM_CUSTOM_EMOJI[key]
-        icon = tg_custom_emoji_html(eid, alt)
-    else:
-        icon = _PLAIN_PLATFORM_EMOJI[key]
-    return f"{icon} {label} {mark}"
+def _published_platform_icons(post: dict, *, custom_emoji: bool) -> str:
+    icons: list[str] = []
+    for key, flag_key, at_key in _LIST_PLATFORMS:
+        if not _platform_published(post, flag_key, at_key):
+            continue
+        if custom_emoji:
+            eid, alt = ARCHIVE_PLATFORM_CUSTOM_EMOJI[key]
+            icons.append(tg_custom_emoji_html(eid, alt))
+        else:
+            icons.append(_PLAIN_PLATFORM_EMOJI[key])
+    return " ".join(icons)
 
 
 def format_archive_post_list_row(
@@ -106,20 +99,11 @@ def format_archive_post_list_row(
     created = _parse_dt(post.get("created_at"))
     time_s = to_msk(created).strftime("%H:%M") if created else "—"
     name = html.escape(compact_archive_post_name(post.get("name")))
-    photos, videos = _media_counts(post)
-    marks = [
-        _platform_mark(
-            key,
-            _platform_published(post, flag_key, at_key),
-            custom_emoji=custom_emoji,
-        )
-        for key, flag_key, at_key in _LIST_PLATFORMS
-    ]
-    return (
-        f"<b>{index}.</b> {time_s} · {name} · {photos}📷 {videos}📹\n"
-        f"{'   '.join(marks[:3])}\n"
-        f"{'   '.join(marks[3:])}"
-    )
+    icons = _published_platform_icons(post, custom_emoji=custom_emoji)
+    header = f"<b>{index}. {time_s}</b>  {name}"
+    if not icons:
+        return header
+    return f"{header}\n{icons}"
 
 
 def _page_slice(posts: list[dict], page: int, per_page: int) -> tuple[int, list[dict], int, int]:
@@ -164,7 +148,7 @@ def format_archive_day_html(
 ) -> str:
     page, chunk, start, total_pages = _page_slice(posts, page, per_page)
     month_gen = MSK_MONTH_GENITIVE[month] if 1 <= month <= 12 else str(month)
-    header = f"📁 {day} {month_gen} {year} · {len(posts)}"
+    header = f"📁 <b>{day} {month_gen} {year}</b> · {len(posts)}"
     if total_pages > 1:
         header += f" · стр. {page + 1}/{total_pages}"
     if not posts:
@@ -182,7 +166,7 @@ def format_archive_today_html(
     years_follow: bool = True,
 ) -> str:
     page, chunk, start, total_pages = _page_slice(posts, page, per_page)
-    header = f"📁 Архив постов\n\n📅 Сегодня ({html.escape(today_label)}) · {len(posts)}"
+    header = f"📁 <b>Архив постов</b>\n\n📅 <b>Сегодня ({html.escape(today_label)})</b> · {len(posts)}"
     if total_pages > 1:
         header += f" · стр. {page + 1}/{total_pages}"
     text = _fit_rows(header, chunk, start, custom_emoji=custom_emoji) if posts else header

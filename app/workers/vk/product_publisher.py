@@ -1226,6 +1226,31 @@ class VKProductPublisher:
             from app.db.post_queries import insert_publication_log
 
             vk_product_id = result.get("market_item_id") or result.get("item_id")
+            # Лог успеха Market пишем до INSERT: если строка products не сохранится,
+            # «Обновление постов» сможет добрать товар только для реальной публикации.
+            db_market_log = SessionLocal()
+            try:
+                insert_publication_log(
+                    db_market_log,
+                    post_id,
+                    "vk_market",
+                    "success",
+                    f"Published to VK Market item {vk_product_id}",
+                )
+                db_market_log.commit()
+            except Exception as market_log_err:
+                logger.warning(
+                    "Failed to persist vk_market success log for post %s: %s",
+                    post_id,
+                    market_log_err,
+                )
+                try:
+                    db_market_log.rollback()
+                except Exception:
+                    pass
+            finally:
+                db_market_log.close()
+
             from app.utils.vk_urls import market_product_url
 
             vk_product_link = market_product_url(self.group_id, int(vk_product_id))

@@ -9,6 +9,26 @@ from sqlalchemy.orm import Session
 
 USED_EXCLUDED_COLLECTIONS = ("iPhone новые", "Airpods", "Apple Watch", "iPad", "custom")
 
+# SQL-фильтр б/у-ветки: новые альбомы, «новые» и «* новые» в список б/у не входят.
+USED_LIST_COLLECTION_SQL = """
+(p.collection_name IS NULL OR (
+    p.collection_name NOT IN (:c1, :c2, :c3, :c4, :c5)
+    AND LOWER(BTRIM(p.collection_name)) <> 'новые'
+    AND LOWER(BTRIM(p.collection_name)) NOT LIKE '% новые'
+))
+""".strip()
+
+
+def is_excluded_from_used_list(collection_name: Optional[str]) -> bool:
+    """True для новых/custom-коллекций, которые не должны попадать в список б/у."""
+    name = (collection_name or "").strip()
+    if not name:
+        return False
+    if name in USED_EXCLUDED_COLLECTIONS:
+        return True
+    lowered = name.lower()
+    return lowered == "новые" or lowered.endswith(" новые")
+
 # Широкие строки (>~26 колонок за раз) рвут app→PG в Docker — грузим частями.
 _PRODUCT_DETAIL_COLUMNS_1 = """
     id, post_id, vk_product_id, vk_product_link, telegram_link,
@@ -84,7 +104,9 @@ def insert_product_row(
 def ensure_missing_products_for_tg_posts(db: Session, *, days: int = 3) -> int:
     """Создаёт строки products только для недавних TG-постов без товара.
 
-    Без окна по дате бэкап поднимал архивные/рекламные посты в каталог б/у.
+    Добираем лишь посты с успешной публикацией в товары ВК: иначе «Обновление
+    постов» поднимало в каталог б/у позиции, которые специально шли без тумблера
+    «Товары ВК». Без окна по дате бэкап поднимал архивные/рекламные посты.
     Берём посты за последние `days` суток и только с распознанной ценой.
     """
     from app.utils.product_parser import parse_product_data
@@ -108,13 +130,23 @@ def ensure_missing_products_for_tg_posts(db: Session, *, days: int = 3) -> int:
         post_id = row["id"]
         parsed = parse_product_data(row["text"] or "")
         price = parsed.get("price")
-        if not price:
+        market_ok = bool(
+            db.execute(
+                text(
+                    "SELECT 1 FROM publication_logs "
+                    "WHERE post_id = :id AND platform = 'vk_market' AND status = 'success' "
+                    "LIMIT 1"
+                ),
+                {"id": post_id},
+            ).first()
+        )
+        if not market_ok or not price:
             continue
         name = (parsed.get("name") or "").strip()
         if not name:
             name = ((row["text"] or "").strip().split("\n")[0] or "Товар")[:120]
         collection = parsed.get("collection")
-        if (collection or "").strip() in USED_EXCLUDED_COLLECTIONS:
+        if is_excluded_from_used_list(collection):
             continue
         insert_product_row(
             db,
@@ -175,8 +207,7 @@ def fetch_used_products_for_list(db: Session) -> list[dict[str, Any]]:
             "FROM products p "
             "LEFT JOIN posts po ON po.id = p.post_id "
             "WHERE p.status = 'active' "
-            "AND (p.collection_name IS NULL OR p.collection_name NOT IN "
-            "(:c1, :c2, :c3, :c4, :c5)) "
+            f"AND {USED_LIST_COLLECTION_SQL} "
             "ORDER BY p.id"
         ),
         {
@@ -203,11 +234,10 @@ def fetch_used_products_for_list(db: Session) -> list[dict[str, Any]]:
     ]
 
 
-_UNLINKED_USED_WHERE = """
+_UNLINKED_USED_WHERE = f"""
 p.status = 'active'
 AND (p.avito_item_id IS NULL OR BTRIM(CAST(p.avito_item_id AS text)) = '')
-AND (p.collection_name IS NULL OR p.collection_name NOT IN
-     (:c1, :c2, :c3, :c4, :c5))
+AND {USED_LIST_COLLECTION_SQL}
 """
 
 

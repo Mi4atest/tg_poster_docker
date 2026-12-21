@@ -93,10 +93,11 @@ async def _clear_state_keep_products_back(state: FSMContext) -> str:
 
 def _filter_used_products_only(products: list[dict]) -> list[dict]:
     """Оставляет только б/у-ветку, исключая новые и custom-конструктор."""
-    new_collection_values = {"iPhone новые", "Airpods", "Apple Watch", "iPad", "custom"}
+    from app.db.product_queries import is_excluded_from_used_list
+
     return [
         p for p in products
-        if (p.get("collection_name") or "").strip() not in new_collection_values
+        if not is_excluded_from_used_list(p.get("collection_name"))
     ]
 
 

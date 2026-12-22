@@ -4,7 +4,7 @@ from __future__ import annotations
 import html
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Optional, Sequence
 
 from app.db.avito_market_watchlist_queries import used_catalog_config
@@ -14,9 +14,12 @@ from app.utils.buyback_estimator import (
     UsedStockSummary,
     estimate_buyback,
     format_buyback_compact_line,
-    format_buyback_suffix_short,
 )
-from app.utils.iphone_parser import get_model_display_name, sort_models_for_display
+from app.utils.iphone_parser import (
+    get_model_display_name,
+    get_models_for_version,
+    sort_models_for_display,
+)
 from app.utils.market_daily import summarize_market_trend
 from app.utils.time_msk import to_msk
 
@@ -98,6 +101,23 @@ def parse_product_price_rub(raw_price: Any) -> Optional[int]:
     return val if val > 0 else None
 
 
+def sort_used_market_configs(
+    configs: Sequence[tuple[str, int]],
+) -> list[tuple[str, int]]:
+    """Сортирует пары модель/память: старые модели → новые, внутри модели по памяти."""
+    found = {(str(model), int(memory_gb)) for model, memory_gb in configs}
+    if not found:
+        return []
+    models_order = {
+        name: idx
+        for idx, name in enumerate(sort_models_for_display(list({m for m, _ in found})))
+    }
+    return sorted(
+        found,
+        key=lambda cfg: (models_order.get(cfg[0], 999), cfg[1], cfg[0]),
+    )
+
+
 def extract_used_configs_from_products(
     products: Sequence[dict[str, Any]],
 ) -> list[tuple[str, int]]:
@@ -110,16 +130,138 @@ def extract_used_configs_from_products(
         )
         if matched:
             found.add(matched)
-    if not found:
-        return []
-    models_order = {
-        name: idx
-        for idx, name in enumerate(sort_models_for_display(list({m for m, _ in found})))
+    return sort_used_market_configs(found)
+
+
+def merge_used_market_configs(
+    stock_configs: Sequence[tuple[str, int]],
+    tracked_configs: Sequence[tuple[str, int]],
+) -> list[tuple[str, int]]:
+    """Объединяет конфиги витрины и отслеживания рынка Avito."""
+    return sort_used_market_configs([*stock_configs, *tracked_configs])
+
+
+def filter_configs_by_models(
+    configs: Sequence[tuple[str, int]],
+    models: set[str],
+) -> list[tuple[str, int]]:
+    wanted = {str(model) for model in models}
+    return [(model, memory_gb) for model, memory_gb in configs if model in wanted]
+
+
+def models_for_used_version(
+    version: str,
+    tracked_configs: Sequence[tuple[str, int]] = (),
+) -> set[str]:
+    """Модели серии из каталога отслеживания, даже если сейчас нет в наличии."""
+    grouped = {model: [] for model, _ in tracked_configs}
+    return set(get_models_for_version(version, grouped))
+
+
+def _plural_ru(n: int, one: str, few: str, many: str) -> str:
+    n_abs = abs(int(n)) % 100
+    n1 = n_abs % 10
+    if 11 <= n_abs <= 14:
+        return many
+    if n1 == 1:
+        return one
+    if 2 <= n1 <= 4:
+        return few
+    return many
+
+
+def _days_word(n: int) -> str:
+    return f"{int(n)} {_plural_ru(n, 'день', 'дня', 'дней')}"
+
+
+def _signal_icon(signal: str) -> str:
+    return {"green": "🟢", "yellow": "🟡", "red": "🔴"}.get(signal, "🟡")
+
+
+def _signal_caption(verdict: BuybackVerdict) -> str:
+    titles = {
+        "green": "берём охотно",
+        "yellow": "обычный спрос",
+        "red": "осторожно",
     }
-    return sorted(
-        found,
-        key=lambda cfg: (models_order.get(cfg[0], 999), cfg[1], cfg[0]),
-    )
+    title = titles.get(verdict.signal, "обычный спрос")
+    reason = (verdict.signal_reason or "").strip()
+    if reason:
+        return f"{title}: {reason}"
+    return title
+
+
+def _sales_human(sales: UsedSalesSummary) -> str:
+    if sales.sold_count <= 0:
+        return "Мы продали: за 60 дней не было"
+    bits = [f"{sales.sold_count} за 60 дней"]
+    if sales.median_sale_rub:
+        bits.append(f"~{_rub(sales.median_sale_rub)}")
+    if sales.median_days is not None:
+        bits.append(f"за {_days_word(sales.median_days)}")
+    return "Мы продали: " + ", ".join(bits)
+
+
+def _stock_human(stock: UsedStockSummary) -> str:
+    if stock.count <= 0:
+        return "В наличии: нет"
+    price_bit = ""
+    if stock.min_rub is not None and stock.max_rub is not None:
+        if stock.min_rub == stock.max_rub:
+            price_bit = f" ({_rub(stock.min_rub)})"
+        else:
+            price_bit = f" ({_rub(stock.min_rub)}–{_rub(stock.max_rub)})"
+    return f"В наличии: {stock.count} шт.{price_bit}"
+
+
+def _trend_human(trend_pct: Optional[int], trend_delta_rub: Optional[int]) -> str:
+    badge = _trend_badge(trend_pct, trend_delta_rub)
+    if not badge:
+        return ""
+    if trend_delta_rub == 0 or trend_pct == 0:
+        return "за месяц без изменений"
+    sign = "+" if (trend_delta_rub or 0) > 0 else "−"
+    return f"за месяц {sign}{abs(int(trend_pct or 0))}%"
+
+
+def _avito_stale_suffix(as_of: Optional[datetime], *, now: Optional[datetime] = None) -> str:
+    if as_of is None:
+        return ""
+    moment = now or datetime.now(timezone.utc)
+    local = to_msk(as_of)
+    moment_local = to_msk(moment)
+    if (moment_local.date() - local.date()).days > 3:
+        return f", данные от {local.strftime('%d.%m')}"
+    return ""
+
+
+def _avito_human_line(q: AvitoConfigQuote, *, now: Optional[datetime] = None) -> str:
+    if q.median_rub:
+        price = f"~{_rub(q.median_rub)} ({_rub(q.q25_rub)}–{_rub(q.q75_rub)})"
+    elif q.q25_rub or q.q75_rub:
+        if q.q25_rub == q.q75_rub:
+            price = _rub(q.q25_rub)
+        else:
+            price = f"{_rub(q.q25_rub)}–{_rub(q.q75_rub)}"
+    else:
+        return "Avito: нет свежих данных"
+    bits = [price]
+    trend = _trend_human(q.trend_pct, q.trend_delta_rub)
+    if trend:
+        bits.append(trend)
+    stale = _avito_stale_suffix(q.as_of, now=now)
+    return "Avito: " + ", ".join(bits) + stale
+
+
+BUYBACK_LEGEND_HTML = (
+    "<blockquote expandable>"
+    "<b>Что значат цвета выкупа</b>\n"
+    "🟢 Берём охотно: в наличии не больше одного, рынок не упал. "
+    "Продажи быстрые или на витрине пусто.\n"
+    "🟡 Обычный спрос: средний случай, без явного дефицита и без затоваривания.\n"
+    "🔴 Осторожно: много в наличии, долго продаётся или рынок Avito падает."
+    "</blockquote>"
+)
 
 
 def build_avito_config_quotes(
@@ -219,6 +361,34 @@ def build_avito_config_quotes(
     return result
 
 
+def _series_config_line(q: AvitoConfigQuote) -> str:
+    memory = html.escape(q.memory_spaced)
+    stock = q.stock_summary or UsedStockSummary()
+    stock_bit = "нет в наличии" if stock.count <= 0 else f"в наличии {stock.count}"
+    if q.buyback_verdict is not None:
+        icon = _signal_icon(q.buyback_verdict.signal)
+        return (
+            f"{icon} {memory}: выкуп до {_rub(q.buyback_verdict.buyback_max_rub)}"
+            f" · {stock_bit}"
+        )
+    if q.median_rub:
+        return f"{memory}: Avito ~{_rub(q.median_rub)} · {stock_bit}"
+    return f"{memory}: {stock_bit}"
+
+
+def _group_quotes_by_model(
+    quotes: Sequence[AvitoConfigQuote],
+) -> list[tuple[str, list[AvitoConfigQuote]]]:
+    grouped: dict[str, list[AvitoConfigQuote]] = {}
+    order: list[str] = []
+    for q in quotes:
+        if q.model not in grouped:
+            grouped[q.model] = []
+            order.append(q.model)
+        grouped[q.model].append(q)
+    return [(model, grouped[model]) for model in order]
+
+
 def format_series_avito_block_html(
     quotes: Sequence[AvitoConfigQuote],
     *,
@@ -227,76 +397,64 @@ def format_series_avito_block_html(
     """Блок рынка Avito для уровня 2 (серия, например iPhone 15)."""
     if not quotes:
         return ""
-    lines: list[str] = []
-    for q in quotes:
-        if q.median_rub:
-            price_main = (
-                f"<b>{_rub(q.median_rub)}</b> ({_range_compact(q.q25_rub, q.q75_rub)})"
-            )
-        elif q.q25_rub or q.q75_rub:
-            price_main = f"<b>{_rub(q.q25_rub)}–{_rub(q.q75_rub)}</b>"
-        else:
-            price_main = "—"
-        badge = _trend_badge(q.trend_pct, q.trend_delta_rub)
-        suffix = f" {badge}" if badge else ""
-        buyback = ""
-        if q.buyback_verdict is not None:
-            buyback = " · " + html.escape(format_buyback_suffix_short(q.buyback_verdict))
-        label = html.escape(f"{q.short_model} {q.memory_label}")
-        lines.append(f"{label} · {price_main}{suffix}{buyback}")
+    groups = _group_quotes_by_model(quotes)
+    has_signal = any(q.buyback_verdict is not None for q in quotes)
+    legend = f"\n{BUYBACK_LEGEND_HTML}" if has_signal else ""
 
-    body = "\n".join(lines)
     if len(quotes) > collapse_after:
+        plain_parts: list[str] = []
+        for model, items in groups:
+            plain_parts.append(html.escape(get_model_display_name(model)))
+            plain_parts.extend(html.escape(_series_config_line(q)) for q in items)
+            plain_parts.append("")
+        body = "\n".join(plain_parts).strip()
         return (
-            f"\n\n📊 <b>Рынок Avito (б/у)</b> ({len(quotes)} конфиг.), нажмите чтобы раскрыть:\n"
+            f"\n\n📊 <b>Выкуп и рынок (б/у)</b> ({len(quotes)} конфиг.), нажмите чтобы раскрыть:\n"
             f"<blockquote expandable>{body}</blockquote>"
+            f"{legend}"
         )
-    return f"\n\n📊 <b>Рынок Avito (б/у):</b>\n{body}"
+
+    blocks: list[str] = []
+    for model, items in groups:
+        lines = [f"<b>{html.escape(get_model_display_name(model))}</b>"]
+        lines.extend(html.escape(_series_config_line(q)) for q in items)
+        blocks.append("<blockquote>" + "\n".join(lines) + "</blockquote>")
+    return "\n\n📊 <b>Выкуп и рынок (б/у):</b>\n" + "\n".join(blocks) + legend
 
 
-def format_model_avito_block_html(quotes: Sequence[AvitoConfigQuote]) -> str:
+def _model_quote_block_html(q: AvitoConfigQuote, *, now: Optional[datetime] = None) -> str:
+    sales = q.sales_summary or UsedSalesSummary()
+    stock = q.stock_summary or UsedStockSummary()
+    lines: list[str] = []
+    if q.buyback_verdict is not None:
+        icon = _signal_icon(q.buyback_verdict.signal)
+        caption = html.escape(_signal_caption(q.buyback_verdict))
+        lines.append(f"<b>{html.escape(q.memory_spaced)}</b> · {icon} {caption}")
+        lines.append(
+            f"Выкупать до <b>{html.escape(_rub(q.buyback_verdict.buyback_max_rub))}</b>"
+        )
+        lines.append(html.escape(_sales_human(sales)))
+        lines.append(html.escape(_stock_human(stock)))
+    else:
+        lines.append(f"<b>{html.escape(q.memory_spaced)}</b>")
+        lines.append(html.escape(_stock_human(stock)))
+    lines.append(html.escape(_avito_human_line(q, now=now)))
+    return "<blockquote>" + "\n".join(lines) + "</blockquote>"
+
+
+def format_model_avito_block_html(
+    quotes: Sequence[AvitoConfigQuote],
+    *,
+    now: Optional[datetime] = None,
+) -> str:
     """Блок рынка Avito для уровня 3 (конкретная модель, например iPhone 15 Pro Max)."""
     if not quotes:
         return ""
-    lines: list[str] = []
-    for q in quotes:
-        if q.buyback_verdict is not None:
-            buyback = html.escape(
-                format_buyback_compact_line(
-                    q.buyback_verdict,
-                    q.sales_summary,
-                    q.stock_summary,
-                    include_stock=True,
-                )
-            )
-            avito_bit = ""
-            if q.median_rub:
-                avito_bit = (
-                    f" · Avito {_rub_k(q.median_rub)}"
-                    f" ({_range_compact(q.q25_rub, q.q75_rub)})"
-                )
-            elif q.q25_rub or q.q75_rub:
-                avito_bit = f" · Avito {_range_compact(q.q25_rub, q.q75_rub)}"
-            badge = _trend_badge(q.trend_pct, q.trend_delta_rub)
-            badge_bit = f" {badge}" if badge else ""
-            lines.append(
-                f"{html.escape(q.memory_spaced)}: {buyback}{html.escape(avito_bit)}{badge_bit}"
-            )
-            continue
-
-        price_main = (
-            f"<b>{_rub(q.median_rub)}</b> ({_range_compact(q.q25_rub, q.q75_rub)})"
-            if q.median_rub
-            else f"<b>{_rub(q.q25_rub)}–{_rub(q.q75_rub)}</b>"
-        )
-        parts = [f"{html.escape(q.memory_spaced)}: {price_main}"]
-        badge = _trend_badge(q.trend_pct, q.trend_delta_rub)
-        if badge:
-            parts.append(badge)
-        if q.as_of:
-            parts.append(to_msk(q.as_of).strftime("%d.%m"))
-        lines.append(" · ".join(parts))
-    return "\n\n📊 <b>Рынок Avito (б/у):</b>\n" + "\n".join(lines)
+    blocks = [_model_quote_block_html(q, now=now) for q in quotes]
+    legend = ""
+    if any(q.buyback_verdict is not None for q in quotes):
+        legend = "\n" + BUYBACK_LEGEND_HTML
+    return "\n\n📊 <b>Выкуп и рынок (б/у):</b>\n" + "\n".join(blocks) + legend
 
 
 def format_product_avito_hint_rich(

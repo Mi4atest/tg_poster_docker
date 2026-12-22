@@ -585,7 +585,11 @@ def get_iphone_models_keyboard(version_models: Dict[str, List[dict]], version: s
         display_name = replace_color_with_emoji(display_name)
         
         # Формируем текст кнопки с количеством
-        button_text = f"📱 {display_name} ({count})"
+        button_text = (
+            f"📱 {display_name} (нет в наличии)"
+            if count == 0
+            else f"📱 {display_name} ({count})"
+        )
         
         buttons.append([
             InlineKeyboardButton(

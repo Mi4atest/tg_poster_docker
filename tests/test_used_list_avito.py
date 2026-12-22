@@ -20,6 +20,8 @@ from app.bot.utils.used_list_avito import (
     format_model_avito_block_html,
     format_product_avito_hint_rich,
     format_series_avito_block_html,
+    merge_used_market_configs,
+    models_for_used_version,
     parse_product_price_rub,
 )
 from app.db import avito_market_queries as qmod
@@ -93,17 +95,29 @@ def test_parse_product_price_and_extract_configs():
     ]
 
 
+def test_merge_stock_and_tracked_configs_and_version_models():
+    stock = [("iPhone 15 Pro Max", 256)]
+    tracked = [("iPhone 15 Pro Max", 512), ("iPhone 15", 128), ("iPhone 14", 128)]
+    assert merge_used_market_configs(stock, tracked) == [
+        ("iPhone 14", 128),
+        ("iPhone 15", 128),
+        ("iPhone 15 Pro Max", 256),
+        ("iPhone 15 Pro Max", 512),
+    ]
+    assert models_for_used_version("15", tracked) == {"iPhone 15", "iPhone 15 Pro Max"}
+
+
 def test_series_block_open_under_limit_and_collapsible_above():
     short = [
         _make_quote("iPhone 15 Pro", 128, 1, 41_000, 39_000, 43_000, -4, -1_500),
         _make_quote("iPhone 15 Pro Max", 256, 2, 44_000, 42_990, 47_490, -12, -6_000),
     ]
     html_open = format_series_avito_block_html(short)
-    assert "Рынок Avito (б/у):" in html_open
-    assert "<blockquote" not in html_open
-    assert "15 Pro Max 256ГБ" in html_open
-    assert "44 000 ₽" in html_open
-    assert "📉 −12%" in html_open
+    assert "Выкуп и рынок (б/у):" in html_open
+    assert "<blockquote>" in html_open
+    assert "15 Pro Max" in html_open
+    assert "256 ГБ" in html_open
+    assert "Avito ~44 000 ₽" in html_open
 
     many = [
         _make_quote("iPhone 15", 128, 1),
@@ -123,9 +137,15 @@ def test_model_block_and_rich_product_card_hint():
         _make_quote("iPhone 15 Pro Max", 256, 2, 44_000, 42_990, 47_490, -12, -6_000),
         _make_quote("iPhone 15 Pro Max", 512, 3, 52_000, 49_000, 55_000, 0, 0),
     ]
-    block = format_model_avito_block_html(quotes)
-    assert "256 ГБ: <b>44 000 ₽</b> (43к–47.5к) · 📉 −12% · 27.11" in block
-    assert "512 ГБ: <b>52 000 ₽</b> (49к–55к) · ➡️ 0% · 27.11" in block
+    now = datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc)
+    block = format_model_avito_block_html(quotes, now=now)
+    assert "<blockquote>" in block
+    assert "<b>256 ГБ</b>" in block
+    assert "Avito: ~44 000 ₽ (42 990 ₽–47 490 ₽), за месяц −12%" in block
+    assert "<b>512 ГБ</b>" in block
+    assert "Avito: ~52 000 ₽ (49 000 ₽–55 000 ₽), за месяц без изменений" in block
+    stale = format_model_avito_block_html(quotes, now=datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc))
+    assert "данные от 27.11" in stale
 
     with_buyback = [
         _make_quote(
@@ -140,13 +160,17 @@ def test_model_block_and_rich_product_card_hint():
             with_buyback=True,
         )
     ]
-    block_bb = format_model_avito_block_html(with_buyback)
-    assert "Выкуп до" in block_bb
-    assert "прод./60д" in block_bb
-    assert "Avito" in block_bb
+    block_bb = format_model_avito_block_html(with_buyback, now=now)
+    assert "Выкупать до" in block_bb
+    assert "Мы продали:" in block_bb
+    assert "В наличии:" in block_bb
+    assert "Avito:" in block_bb
+    assert "Что значат цвета выкупа" in block_bb
+    assert "продажа ~" not in block_bb
 
     series_bb = format_series_avito_block_html(with_buyback)
     assert "выкуп до" in series_bb
+    assert "Что значат цвета выкупа" in series_bb
 
     snapshot = {
         "id": 77,

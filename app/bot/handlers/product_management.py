@@ -531,11 +531,41 @@ def format_avito_market_hint_html(snapshot: Optional[dict]) -> str:
     return f"📊 Avito: {prices}{date_bit}\n"
 
 
-async def load_avito_quotes_for_used_products(products: list[dict]) -> list:
+async def load_tracked_avito_market_configs() -> list[tuple[str, int]]:
+    """Конфиги из watchlist и сохранённых отчётов «Оценка рынка Avito»."""
+    from app.db.avito_market_queries import list_success_snapshot_configs
+    from app.db.avito_market_watchlist_queries import list_watchlist_keys
+    from app.db.database import run_db
+
+    keys: set[tuple[str, int]] = set()
+    try:
+        keys.update(await run_db(list_watchlist_keys))
+    except Exception:
+        logger.exception("Failed to load Avito watchlist keys")
+    try:
+        for row in await run_db(list_success_snapshot_configs):
+            model = str(row.get("model") or "").strip()
+            memory = row.get("memory_gb")
+            if not model or memory is None:
+                continue
+            keys.add((model, int(memory)))
+    except Exception:
+        logger.exception("Failed to load Avito snapshot configs")
+    return list(keys)
+
+
+async def load_avito_quotes_for_used_products(
+    products: list[dict],
+    *,
+    extra_configs: Optional[list[tuple[str, int]]] = None,
+    only_models: Optional[set[str]] = None,
+) -> list:
     """Батч-загрузка сводок рынка Avito + вердикта выкупа для списка б/у."""
     from app.bot.utils.used_list_avito import (
         build_avito_config_quotes,
         extract_used_configs_from_products,
+        filter_configs_by_models,
+        merge_used_market_configs,
     )
     from app.db.avito_market_queries import get_market_summaries_for_configs
     from app.db.database import run_db
@@ -546,7 +576,12 @@ async def load_avito_quotes_for_used_products(products: list[dict]) -> list:
         service = get_settings_service()
         if not service.is_avito_market_enabled():
             return []
-        configs = extract_used_configs_from_products(products)
+        stock_configs = extract_used_configs_from_products(products)
+        tracked = extra_configs if extra_configs is not None else await load_tracked_avito_market_configs()
+        if only_models:
+            stock_configs = filter_configs_by_models(stock_configs, only_models)
+            tracked = filter_configs_by_models(tracked, only_models)
+        configs = merge_used_market_configs(stock_configs, tracked)
         if not configs:
             return []
         raw = await run_db(get_market_summaries_for_configs, configs)
@@ -1086,6 +1121,9 @@ async def products_list(callback: CallbackQuery, state: FSMContext):
     
     # Группируем товары по моделям для inline-клавиатуры (iPhone X (1), iPhone 11 (2), ...)
     grouped_products = group_products_by_model(products)
+    tracked_configs = await load_tracked_avito_market_configs()
+    for model_name, _memory in tracked_configs:
+        grouped_products.setdefault(model_name, [])
     
     # Формируемый список сверху (полный список товаров с ценами и ссылками)
     text = f"📦 Список товаров ({total}):\n\n"
@@ -1187,8 +1225,16 @@ async def iphone_version_models(callback: CallbackQuery, state: FSMContext):
         return
 
     # Получаем модели для выбранной версии
+    from app.bot.utils.used_list_avito import (
+        filter_configs_by_models,
+        format_series_avito_block_html,
+        models_for_used_version,
+    )
     from app.utils.iphone_parser import get_models_for_version
     version_models = get_models_for_version(version, grouped_products)
+    tracked_configs = await load_tracked_avito_market_configs()
+    for model_name in models_for_used_version(version, tracked_configs):
+        version_models.setdefault(model_name, [])
     
     if not version_models:
         await callback.answer(f"Модели версии {version} не найдены")
@@ -1208,11 +1254,17 @@ async def iphone_version_models(callback: CallbackQuery, state: FSMContext):
         text = f"📦 Другие товары ({len(version_products)})\n\n"
     else:
         text = f"📱 iPhone {version} ({len(version_products)})\n\n"
-    text += format_full_products_list(version_products)
+    if version_products:
+        text += format_full_products_list(version_products)
+    else:
+        text += "Сейчас нет товаров в наличии.\n"
 
-    from app.bot.utils.used_list_avito import format_series_avito_block_html
-
-    avito_quotes = await load_avito_quotes_for_used_products(version_products)
+    series_models = set(version_models)
+    avito_quotes = await load_avito_quotes_for_used_products(
+        version_products,
+        extra_configs=filter_configs_by_models(tracked_configs, series_models),
+        only_models=series_models,
+    )
     text += format_series_avito_block_html(avito_quotes)
     
     # Показываем модели версии
@@ -1258,10 +1310,6 @@ async def iphone_model_products(callback: CallbackQuery, state: FSMContext):
     # Получаем товары для выбранной модели
     model_products = grouped_products.get(model, [])
     
-    if not model_products:
-        await callback.answer(f"Товары модели {model} не найдены")
-        return
-    
     # Определяем версию модели для кнопки "Назад"
     from app.utils.iphone_parser import get_main_iphone_versions
     model_lower = model.lower()
@@ -1283,11 +1331,20 @@ async def iphone_model_products(callback: CallbackQuery, state: FSMContext):
     # Формируем текст: список товаров модели сверху
     display_name = get_model_display_name(model)
     text = f"📱 {display_name} ({len(model_products)})\n\n"
-    text += format_full_products_list(model_products)
+    if model_products:
+        text += format_full_products_list(model_products)
+    else:
+        text += "Сейчас нет товаров в наличии.\n"
 
     from app.bot.utils.used_list_avito import format_model_avito_block_html
 
-    avito_quotes = await load_avito_quotes_for_used_products(model_products)
+    avito_quotes = await load_avito_quotes_for_used_products(
+        model_products,
+        only_models={model},
+    )
+    if not model_products and not avito_quotes:
+        await callback.answer(f"Товары модели {model} не найдены")
+        return
     text += format_model_avito_block_html(avito_quotes)
     
     # Показываем товары с пагинацией

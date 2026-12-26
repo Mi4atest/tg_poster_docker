@@ -18,7 +18,7 @@ from app.bot.utils.product_list_formatter import format_full_products_list
 from app.bot.utils.used_products_lists import RESERVED_SLOT_TEXT
 from app.services.settings_service import get_settings_service
 from app.utils.max_share_link import resolve_max_channel_share_url
-from app.utils.product_formatter import format_product_name_for_list
+from app.utils.used_catalog_battery import format_used_catalog_list_name
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +64,7 @@ def _get_used_products_from_db() -> List[Dict[str, Any]]:
 
 
 def _format_product_line(product: Dict[str, Any]) -> str:
-    formatted_name = format_product_name_for_list(product.get("name", "Без названия"))
+    formatted_name = format_used_catalog_list_name(product)
     price = product.get("price", "") or "Цена не указана"
     max_href = product.get("max_list_href") or _product_max_href(product)
     vk_link = product.get("vk_product_link")

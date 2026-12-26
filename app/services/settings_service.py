@@ -105,6 +105,8 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
             getattr(env_settings, "MAX_USED_PRODUCTS_LIST_MESSAGE_IDS", None) or []
         ),
         "sync_dashboard_messages": {},
+        # Процент АКБ в строках каталога б/у (Telegram / Max).
+        "used_catalog_battery_percent_enabled": True,
     },
     # Прайс в VK-канале (edit одного/нескольких сообщений по шаблону слотов).
     "vk_channel_price": {
@@ -477,6 +479,15 @@ class SettingsService:
 
     def set_max_used_products_list_message_ids(self, ids: list) -> None:
         self.update({"reports": {"max_used_products_list_message_ids": _normalize_str_list(ids)}})
+
+    def is_used_catalog_battery_percent_enabled(self) -> bool:
+        reports = self.get_all().get("reports") or {}
+        if "used_catalog_battery_percent_enabled" in reports:
+            return bool(reports.get("used_catalog_battery_percent_enabled"))
+        return bool(DEFAULT_SETTINGS["reports"].get("used_catalog_battery_percent_enabled", True))
+
+    def set_used_catalog_battery_percent_enabled(self, enabled: bool) -> None:
+        self.update({"reports": {"used_catalog_battery_percent_enabled": bool(enabled)}})
 
     def get_vk_channel_price_config(self) -> Dict[str, Any]:
         data = dict(self.get_all().get("vk_channel_price") or {})

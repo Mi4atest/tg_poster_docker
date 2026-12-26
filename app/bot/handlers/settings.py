@@ -5,6 +5,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from aiogram.exceptions import TelegramBadRequest
 from html import escape
 from datetime import datetime, timezone
+import logging
 import re
 
 from app.bot.keyboards.settings_keyboard import (
@@ -40,6 +41,7 @@ from app.bot.utils.admin_auth import (
 )
 
 router = Router()
+logger = logging.getLogger(__name__)
 
 # Поля интеграций, которые являются секретами → шифруются в encrypted_secrets (set_secret),
 # а не лежат открытым текстом в config["integrations"].
@@ -1348,6 +1350,11 @@ async def save_channel_value(message: Message, state: FSMContext):
 
 # ===================== Отчёты и списки =====================
 
+def _reports_keyboard():
+    enabled = get_settings_service().is_used_catalog_battery_percent_enabled()
+    return get_settings_reports_keyboard(battery_percent_enabled=enabled)
+
+
 def _build_reports_text() -> str:
     svc = get_settings_service()
     vk_ids = ", ".join(str(x) for x in svc.get_vk_report_user_ids()) or "не заданы"
@@ -1355,8 +1362,10 @@ def _build_reports_text() -> str:
     used = ", ".join(str(x) for x in svc.get_used_products_list_message_ids()) or "не заданы"
     used_max_ids = list(svc.get_max_used_products_list_message_ids() or [])
     used_max = ", ".join(used_max_ids) or "не заданы"
+    battery_on = svc.is_used_catalog_battery_percent_enabled()
     return (
         "🗂 Отчёты и списки\n\n"
+        f"АКБ % в каталоге б/у: {'включено' if battery_on else 'выключено'}\n"
         f"VK получатели отчёта: {escape(vk_ids)}\n"
         f"ID сообщений «Наличие» (полный прайс ТГ): {escape(avail)}\n"
         f"ID сообщений «Список б/у» (ТГ): {escape(used)}\n"
@@ -1400,10 +1409,29 @@ async def open_reports(callback: CallbackQuery, state: FSMContext | None = None)
         await state.clear()
     await callback.message.edit_text(
         _build_reports_text(),
-        reply_markup=get_settings_reports_keyboard(),
+        reply_markup=_reports_keyboard(),
         parse_mode="HTML",
     )
     await callback.answer()
+
+
+@router.callback_query(F.data == "settings_toggle_used_catalog_battery")
+async def toggle_used_catalog_battery(callback: CallbackQuery):
+    service = get_settings_service()
+    next_state = not service.is_used_catalog_battery_percent_enabled()
+    service.set_used_catalog_battery_percent_enabled(next_state)
+    await callback.answer("Обновляю каталог б/у…")
+    try:
+        from app.bot.utils.used_products_lists import refresh_used_products_catalogs
+
+        await refresh_used_products_catalogs(callback.bot)
+    except Exception:
+        logger.exception("Failed to refresh used catalogs after battery toggle")
+    await callback.message.edit_text(
+        _build_reports_text(),
+        reply_markup=_reports_keyboard(),
+        parse_mode="HTML",
+    )
 
 
 @router.callback_query(F.data == "settings_max_catalog_reserve")
@@ -1537,7 +1565,7 @@ async def run_max_catalog_reserve(callback: CallbackQuery, state: FSMContext):
         await state.clear()
         await callback.message.edit_text(
             f"❌ Не удалось создать каталог Max:\n{escape(str(exc))}",
-            reply_markup=get_settings_reports_keyboard(),
+            reply_markup=_reports_keyboard(),
             parse_mode="HTML",
         )
         return
@@ -1551,7 +1579,7 @@ async def run_max_catalog_reserve(callback: CallbackQuery, state: FSMContext):
         f"Слотов в настройках: <b>{len(ids)}</b>\n"
         f"Ссылка на первый пост: {escape(catalog_url)}\n\n"
         "Mid сохранены на этом сервере. Другой проект с тем же ботом их не подхватит.",
-        reply_markup=get_settings_reports_keyboard(),
+        reply_markup=_reports_keyboard(),
         parse_mode="HTML",
     )
 

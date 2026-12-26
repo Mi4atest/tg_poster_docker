@@ -13,7 +13,7 @@ from app.db.product_queries import fetch_used_products_for_list
 from app.services.settings_service import get_settings_service
 from app.bot.utils.product_list_formatter import format_full_products_list
 from app.bot.utils.used_products_lists import RESERVED_SLOT_TEXT
-from app.utils.product_formatter import format_product_name_for_list
+from app.utils.used_catalog_battery import format_used_catalog_list_name
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +31,7 @@ def _get_used_products_from_db() -> List[Dict[str, Any]]:
 
 def _format_product_line(product: Dict[str, Any]) -> str:
     """Одна строка товара в формате списка (название со ссылкой, цена, ВК)."""
-    formatted_name = format_product_name_for_list(product.get("name", "Без названия"))
+    formatted_name = format_used_catalog_list_name(product)
     price = product.get("price", "") or "Цена не указана"
     telegram_link = product.get("telegram_link")
     vk_link = product.get("vk_product_link")

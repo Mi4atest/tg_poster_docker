@@ -7,6 +7,8 @@ from typing import Any, Optional
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.utils.used_catalog_battery import parse_catalog_battery_percent
+
 USED_EXCLUDED_COLLECTIONS = ("iPhone новые", "Airpods", "Apple Watch", "iPad", "custom")
 
 # SQL-фильтр б/у-ветки: новые альбомы, «новые» и «* новые» в список б/у не входят.
@@ -203,7 +205,8 @@ def fetch_used_products_for_list(db: Session) -> list[dict[str, Any]]:
             "SELECT p.id, p.name, p.price, p.telegram_link, p.vk_product_link, "
             "p.max_link, p.max_share_url, "
             "po.published_telegram_at, po.published_max_at, "
-            "po.max_share_url AS post_max_share_url "
+            "po.max_share_url AS post_max_share_url, "
+            "po.text AS post_text "
             "FROM products p "
             "LEFT JOIN posts po ON po.id = p.post_id "
             "WHERE p.status = 'active' "
@@ -229,6 +232,7 @@ def fetch_used_products_for_list(db: Session) -> list[dict[str, Any]]:
             "max_share_url": r["max_share_url"] or r["post_max_share_url"],
             "published_telegram_at": r["published_telegram_at"],
             "published_max_at": r["published_max_at"],
+            "battery_percent": parse_catalog_battery_percent(r["post_text"] or ""),
         }
         for r in rows
     ]

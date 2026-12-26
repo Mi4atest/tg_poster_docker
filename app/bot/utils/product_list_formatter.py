@@ -4,7 +4,7 @@
 import re
 from typing import List, Dict, Optional, Tuple
 from app.utils.iphone_parser import group_products_by_model, sort_models_for_display, get_iphone_version_from_model
-from app.utils.product_formatter import format_product_name_for_list
+from app.utils.used_catalog_battery import format_used_catalog_list_name
 
 
 def _extract_memory_mb(name: str) -> int:
@@ -44,6 +44,7 @@ def format_full_products_list(
     exclude_product_id: Optional[int] = None,
     *,
     name_link_key: str = "telegram_link",
+    show_battery_percent: Optional[bool] = None,
 ) -> str:
     """
     Форматирует полный список товаров для отображения в Telegram.
@@ -95,7 +96,10 @@ def format_full_products_list(
         # Добавляем товары модели
         for product in model_products:
             # Форматируем название товара
-            formatted_name = format_product_name_for_list(product.get('name', 'Без названия'))
+            formatted_name = format_used_catalog_list_name(
+                product,
+                show_battery_percent=show_battery_percent,
+            )
             
             # Получаем цену
             price = product.get('price', '')

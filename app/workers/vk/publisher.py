@@ -31,6 +31,13 @@ from app.workers.vk.upload_retry import (
 
 logger = logging.getLogger(__name__)
 
+_LAST_VK_PUBLISH_ERROR: str | None = None
+
+
+def last_vk_publish_error() -> str | None:
+    return _LAST_VK_PUBLISH_ERROR
+
+
 # #region agent log
 _DEBUG_LOG_PATH = "/app/.cursor/debug-de3599.log"
 
@@ -329,6 +336,8 @@ class VKPublisher:
     async def publish_post(self, post_id, signature_enabled: bool = True):
         """Publish a post to VK."""
         raise_if_vk_flood_blocked("wall.post")
+        global _LAST_VK_PUBLISH_ERROR
+        _LAST_VK_PUBLISH_ERROR = None
         db = SessionLocal()
         try:
 
@@ -386,8 +395,10 @@ class VKPublisher:
                     if temp_file and os.path.exists(temp_file):
                         os.unlink(temp_file)
 
-            # Download and upload videos
+            # Один upload на пост: ID потом идёт и на стену, и в товар.
             video_attachments = []
+            shared_video_id = None
+            video_limit_hit = False
             for file_id in post.videos or []:
                 temp_file = None
                 try:
@@ -415,14 +426,28 @@ class VKPublisher:
                     owner_id = upload_result["owner_id"]
                     video_id = upload_result["video_id"]
                     video_attachments.append(f"video{owner_id}_{video_id}")
+                    if shared_video_id is None:
+                        shared_video_id = int(video_id)
                 except Exception as e:
                     logger.error(f"Error uploading video {file_id}: {str(e)}")
                     failed_video_ids.append(file_id)
+                    from app.utils.vk_video_limit import is_vk_video_upload_limit_error
+
+                    if is_vk_video_upload_limit_error(e):
+                        video_limit_hit = True
+                        logger.warning(
+                            "VK video upload blocked (807) for post %s; publishing photos only",
+                            post_id,
+                        )
                 finally:
                     if temp_file and os.path.exists(temp_file):
                         os.unlink(temp_file)
 
-            if _vk_upload_strict_mode() and (failed_photo_ids or failed_video_ids):
+            if _vk_upload_strict_mode() and failed_photo_ids:
+                raise RuntimeError(
+                    f"VK upload strict mode: failed photos={failed_photo_ids}, videos={failed_video_ids}"
+                )
+            if _vk_upload_strict_mode() and failed_video_ids and not video_limit_hit:
                 raise RuntimeError(
                     f"VK upload strict mode: failed photos={failed_photo_ids}, videos={failed_video_ids}"
                 )
@@ -436,7 +461,11 @@ class VKPublisher:
                 from app.services.settings_service import get_settings_service
 
                 if get_settings_service().is_vk_market_publish_allowed():
-                    product_ok = await publish_product_to_vk(post_id)
+                    product_ok = await publish_product_to_vk(
+                        post_id,
+                        video_id=shared_video_id,
+                        defer_video=video_limit_hit,
+                    )
                     if not product_ok:
                         msg = (
                             "VK Market publication failed; wall post was not published"
@@ -638,10 +667,24 @@ class VKPublisher:
                 log_message += f"; failed_photo_ids={','.join(failed_photo_ids)}"
             if failed_video_ids:
                 log_message += f"; failed_video_ids={','.join(failed_video_ids)}"
+            if video_limit_hit:
+                log_message += "; video deferred (807)"
 
             insert_publication_log(db, post_id, "vk", "success", log_message)
 
             db.commit()
+
+            if video_limit_hit or (total_videos and not video_attachments):
+                try:
+                    from app.utils.vk_video_backfill import enqueue_vk_video_backfill
+
+                    enqueue_vk_video_backfill(post_id)
+                except Exception as enqueue_err:
+                    logger.error(
+                        "Failed to enqueue VK video backfill for %s: %s",
+                        post_id,
+                        enqueue_err,
+                    )
 
             logger.info(f"Post {post_id} published to VK successfully")
 
@@ -662,6 +705,7 @@ class VKPublisher:
 
             return True
         except Exception as e:
+            _LAST_VK_PUBLISH_ERROR = str(e)
             logger.error(f"Error publishing post {post_id} to VK: {str(e)}")
             try:
                 db.rollback()

@@ -210,6 +210,59 @@ def ensure_vk_market_ops_table() -> bool:
         return False
 
 
+def ensure_vk_video_backfill_table() -> bool:
+    """Очередь догрузки видео на стену и в товар VK после ошибки 807."""
+    try:
+        inspector = inspect(engine)
+        if "vk_video_backfill" in inspector.get_table_names():
+            return False
+        with engine.connect() as conn:
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE vk_video_backfill (
+                        id SERIAL PRIMARY KEY,
+                        post_id VARCHAR NOT NULL,
+                        status VARCHAR(32) NOT NULL DEFAULT 'pending',
+                        video_id INTEGER,
+                        video_owner_id INTEGER,
+                        wall_done BOOLEAN NOT NULL DEFAULT FALSE,
+                        market_done BOOLEAN NOT NULL DEFAULT FALSE,
+                        attempts INTEGER NOT NULL DEFAULT 0,
+                        next_retry_at TIMESTAMP,
+                        last_error TEXT,
+                        created_at TIMESTAMP,
+                        updated_at TIMESTAMP
+                    )
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_vk_video_backfill_status "
+                    "ON vk_video_backfill (status)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_vk_video_backfill_post "
+                    "ON vk_video_backfill (post_id)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_vk_video_backfill_retry "
+                    "ON vk_video_backfill (next_retry_at)"
+                )
+            )
+            conn.commit()
+        logger.info("Таблица vk_video_backfill создана")
+        return True
+    except Exception as e:
+        logger.error("Ошибка создания vk_video_backfill: %s", e)
+        return False
+
+
 def ensure_avito_item_id_bigint() -> bool:
     """ID объявлений Авито > 2^31 — нужен BIGINT вместо INTEGER."""
     try:
@@ -904,6 +957,7 @@ def ensure_database_schema():
 
     ensure_avito_feed_operations_table()
     ensure_vk_market_ops_table()
+    ensure_vk_video_backfill_table()
     ensure_avito_item_id_bigint()
 
     ensure_new_menu_constructor_columns()

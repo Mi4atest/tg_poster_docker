@@ -92,6 +92,7 @@ class VKProductPublisher:
         self._albums_cache = None
         self._last_api_call = 0
         self._min_api_interval = 3  # Минимальный интервал между запросами к API (секунды)
+        self._last_video_upload_error = None
 
     async def _wait_for_api_interval(self):
         """Ожидание минимального интервала между запросами к API."""
@@ -713,6 +714,7 @@ class VKProductPublisher:
             ID загруженного видео или None
         """
         temp_file = None
+        self._last_video_upload_error = None
         try:
             # Скачиваем видео из Telegram
             video_data = await self._download_telegram_file_with_retry(video_file_id)
@@ -762,6 +764,7 @@ class VKProductPublisher:
                     await asyncio.sleep(delay)
 
         except Exception as e:
+            self._last_video_upload_error = e
             logger.error(f"Error processing product video {video_file_id}: {str(e)}")
             return None
         finally:
@@ -1033,12 +1036,19 @@ class VKProductPublisher:
             logger.error(f"Error updating product price in VK Market: {str(e)}")
             raise
 
-    async def publish_product_to_vk(self, post_id: str) -> bool:
+    async def publish_product_to_vk(
+        self,
+        post_id: str,
+        video_id: Optional[int] = None,
+        defer_video: bool = False,
+    ) -> bool:
         """
         Главная функция публикации товара в ВК.
 
         Args:
             post_id: ID поста
+            video_id: уже загруженный ID видео для стены и товара
+            defer_video: не грузить видео сейчас (ошибка 807), догрузить позже
 
         Returns:
             True если успешно, False иначе
@@ -1196,15 +1206,36 @@ class VKProductPublisher:
                         db_err.close()
                     return False
 
-            # Загружаем видео, если есть
-            video_id = None
-            if post_videos:
-                video_id = await self.upload_product_video(post_videos[0], post)
-                if _vk_upload_strict_mode() and not video_id:
-                    logger.error(
-                        "VK Market upload strict mode: product video upload failed"
+            # Если стена уже загрузила ролик — берём тот же ID.
+            video_deferred = bool(defer_video)
+            if not post_videos:
+                video_id = None
+            elif post_videos and not video_deferred:
+                if video_id:
+                    logger.info(
+                        "Reusing wall video %s for VK Market post %s",
+                        video_id,
+                        post_id,
                     )
-                    return False
+                else:
+                    video_id = await self.upload_product_video(post_videos[0], post)
+                    from app.utils.vk_video_limit import is_vk_video_upload_limit_error
+
+                    if not video_id and is_vk_video_upload_limit_error(
+                        self._last_video_upload_error
+                    ):
+                        video_deferred = True
+                        logger.warning(
+                            "VK Market video upload blocked (807) for post %s; publishing photos only",
+                            post_id,
+                        )
+                    elif _vk_upload_strict_mode() and not video_id:
+                        logger.error(
+                            "VK Market upload strict mode: product video upload failed"
+                        )
+                        return False
+            elif video_deferred:
+                video_id = None
 
             # Публикуем товар
             result = await self.publish_product(
@@ -1298,10 +1329,24 @@ class VKProductPublisher:
                 )
                 if failed_photo_ids:
                     market_log += f"; failed_photo_ids={','.join(failed_photo_ids)}"
+                if video_deferred:
+                    market_log += "; video deferred (807)"
                 insert_publication_log(db, post_id, "vk_market", "success", market_log)
                 db.commit()
             finally:
                 db.close()
+
+            if video_deferred:
+                try:
+                    from app.utils.vk_video_backfill import enqueue_vk_video_backfill
+
+                    enqueue_vk_video_backfill(post_id)
+                except Exception as enqueue_err:
+                    logger.error(
+                        "Failed to enqueue VK video backfill for market post %s: %s",
+                        post_id,
+                        enqueue_err,
+                    )
 
             logger.info(f"Product {vk_product_id} published successfully for post {post_id}")
             return True
@@ -1311,7 +1356,13 @@ class VKProductPublisher:
             return False
 
 
-async def publish_product_to_vk(post_id: str) -> bool:
+async def publish_product_to_vk(
+    post_id: str,
+    video_id: Optional[int] = None,
+    defer_video: bool = False,
+) -> bool:
     """Publish a product to VK Market."""
     publisher = VKProductPublisher()
-    return await publisher.publish_product_to_vk(post_id)
+    return await publisher.publish_product_to_vk(
+        post_id, video_id=video_id, defer_video=defer_video
+    )

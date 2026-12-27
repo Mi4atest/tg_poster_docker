@@ -12,6 +12,7 @@ from app.scheduler.avito_cabinet_worker import AvitoCabinetWorker, get_avito_cab
 from app.scheduler.market_watchlist_worker import MarketWatchlistWorker
 from app.scheduler.vk_market_worker import VkMarketOpsWorker
 from app.scheduler.vk_token_refresh_worker import VkTokenRefreshWorker
+from app.scheduler.vk_video_backfill_worker import VkVideoBackfillWorker
 from app.services.settings_service import get_settings_service
 from app.workers.instagram.token_manager import InstagramGraphTokenManager
 
@@ -38,6 +39,7 @@ class PublicationOrchestrator:
         self.market_watchlist_worker = MarketWatchlistWorker()
         self.vk_market_ops_worker = VkMarketOpsWorker()
         self.vk_token_refresh_worker = VkTokenRefreshWorker()
+        self.vk_video_backfill_worker = VkVideoBackfillWorker()
         self.is_running = False
         self.global_pause = False
 
@@ -119,6 +121,11 @@ class PublicationOrchestrator:
             self.maintenance_tasks["vk_token_refresh"] = task
             logger.info("Started VK ID token refresh worker")
 
+        if "vk_video_backfill" not in self.maintenance_tasks:
+            task = asyncio.create_task(self.vk_video_backfill_worker.run())
+            self.maintenance_tasks["vk_video_backfill"] = task
+            logger.info("Started VK video backfill worker")
+
     async def _run_instagram_token_refresh(self):
         manager = InstagramGraphTokenManager()
         interval = int(getattr(env_settings, "INSTAGRAM_GRAPH_TOKEN_DAILY_CHECK_INTERVAL_SECONDS", 86400) or 86400)
@@ -141,6 +148,7 @@ class PublicationOrchestrator:
         self.market_watchlist_worker.stop()
         self.vk_market_ops_worker.stop()
         self.vk_token_refresh_worker.stop()
+        self.vk_video_backfill_worker.stop()
 
         # Останавливаем всех workers
         for platform, worker in self.workers.items():

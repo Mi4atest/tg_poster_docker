@@ -150,6 +150,19 @@ class PlatformWorker:
             self.queue_manager.mark_as_completed(queue_item_id)
             return
 
+        if self.platform == "vk":
+            from app.utils.vk_video_limit import is_vk_video_upload_limit_error
+            from app.workers.vk.publisher import last_vk_publish_error
+
+            vk_err = last_vk_publish_error() or error_msg
+            if is_vk_video_upload_limit_error(vk_err):
+                logger.error(
+                    "VK publish failed for %s with video limit 807; skipping queue retries",
+                    post_id,
+                )
+                self.queue_manager.mark_as_failed(queue_item_id, error_msg)
+                return
+
         max_attempts = self.QUEUE_AUTO_RETRY_MAX.get(self.platform)
         if max_attempts:
             delay = self._retry_delay_seconds()

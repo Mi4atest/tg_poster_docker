@@ -1351,8 +1351,11 @@ async def save_channel_value(message: Message, state: FSMContext):
 # ===================== Отчёты и списки =====================
 
 def _reports_keyboard():
-    enabled = get_settings_service().is_used_catalog_battery_percent_enabled()
-    return get_settings_reports_keyboard(battery_percent_enabled=enabled)
+    svc = get_settings_service()
+    return get_settings_reports_keyboard(
+        battery_percent_enabled=svc.is_used_catalog_battery_percent_enabled(),
+        vk_wall_price_enabled=svc.is_vk_wall_price_enabled(),
+    )
 
 
 def _build_reports_text() -> str:
@@ -1363,9 +1366,11 @@ def _build_reports_text() -> str:
     used_max_ids = list(svc.get_max_used_products_list_message_ids() or [])
     used_max = ", ".join(used_max_ids) or "не заданы"
     battery_on = svc.is_used_catalog_battery_percent_enabled()
+    wall_price_on = svc.is_vk_wall_price_enabled()
     return (
         "🗂 Отчёты и списки\n\n"
         f"АКБ % в каталоге б/у: {'включено' if battery_on else 'выключено'}\n"
+        f"Автопрайс стены ВК: {'включено' if wall_price_on else 'выключено'}\n"
         f"VK получатели отчёта: {escape(vk_ids)}\n"
         f"ID сообщений «Наличие» (полный прайс ТГ): {escape(avail)}\n"
         f"ID сообщений «Список б/у» (ТГ): {escape(used)}\n"
@@ -1427,6 +1432,32 @@ async def toggle_used_catalog_battery(callback: CallbackQuery):
         await refresh_used_products_catalogs(callback.bot)
     except Exception:
         logger.exception("Failed to refresh used catalogs after battery toggle")
+    await callback.message.edit_text(
+        _build_reports_text(),
+        reply_markup=_reports_keyboard(),
+        parse_mode="HTML",
+    )
+
+
+@router.callback_query(F.data == "settings_toggle_vk_wall_price")
+async def toggle_vk_wall_price(callback: CallbackQuery):
+    service = get_settings_service()
+    next_state = not service.is_vk_wall_price_enabled()
+    service.set_vk_wall_price_enabled(next_state)
+    if next_state:
+        await callback.answer("Автопрайс стены ВК включён, обновляю…")
+        try:
+            from app.workers.vk.wall_price_updater import update_vk_wall_price
+
+            ok, detail = await update_vk_wall_price()
+            if ok:
+                logger.info("VK wall price refresh after enable: %s", detail)
+            else:
+                logger.warning("VK wall price refresh after enable: %s", detail)
+        except Exception:
+            logger.exception("Failed to refresh VK wall price after enable")
+    else:
+        await callback.answer("Автопрайс стены ВК выключен")
     await callback.message.edit_text(
         _build_reports_text(),
         reply_markup=_reports_keyboard(),

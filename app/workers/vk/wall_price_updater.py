@@ -260,14 +260,17 @@ async def update_vk_wall_price(*, dry_run: bool = False) -> Tuple[bool, str]:
 
 def describe_vk_wall_price_status() -> str:
     cfg = get_settings_service().get_vk_wall_price_config()
-    enabled = "вкл" if cfg.get("enabled", True) else "выкл"
+    enabled = bool(cfg.get("enabled", True))
     post_id = cfg.get("post_id")
     photo = cfg.get("photo_attachment") or "не задано"
     lines = [
-        f"Автопрайс стены ВК: {enabled}",
+        f"Автопрайс стены ВК: {'вкл' if enabled else 'выкл'}",
         f"ID поста: {post_id or 'определится по закрепу'}",
         f"Фото: {photo}",
     ]
+    if not enabled:
+        lines.append("Обновление стены приостановлено. Пост можно удалить вручную.")
+        return "\n".join(lines)
     if not community_token():
         lines.append("Статус: токен ВК не задан")
         return "\n".join(lines)

@@ -1,6 +1,7 @@
 """Тесты автопрайса на стене группы ВК."""
 from datetime import datetime, timedelta, timezone
 
+from app.bot.keyboards.settings_keyboard import get_settings_reports_keyboard
 from app.utils.vk_channel_price_formatter import (
     DEFAULT_VK_WALL_FOOTER,
     build_vk_wall_price,
@@ -9,7 +10,10 @@ from app.utils.vk_channel_price_template import (
     extract_price_list_footer,
     parse_price_list_template,
 )
-from app.workers.vk.wall_price_updater import update_vk_wall_price_sync
+from app.workers.vk.wall_price_updater import (
+    describe_vk_wall_price_status,
+    update_vk_wall_price_sync,
+)
 from tests.test_vk_channel_price import VK_MANUAL_PRICE
 
 
@@ -39,6 +43,8 @@ class FakeSettings:
             self.wall["post_id"] = kwargs["post_id"]
         if kwargs.get("photo_attachment") is not None:
             self.wall["photo_attachment"] = kwargs["photo_attachment"] or None
+        if kwargs.get("enabled") is not None:
+            self.wall["enabled"] = bool(kwargs["enabled"])
 
 
 class FakeWallApi:
@@ -202,3 +208,47 @@ def test_wall_price_dry_run_does_not_mutate(monkeypatch):
     assert "action=edit" in detail
     assert "post_id=27470" in detail
     assert not any(call[0] in {"edit", "post", "pin", "delete"} for call in api.calls)
+
+
+def test_wall_price_skips_when_disabled(monkeypatch):
+    settings = FakeSettings(enabled=False)
+    api = FakeWallApi(_price_post(can_edit=1))
+    monkeypatch.setattr(
+        "app.workers.vk.wall_price_updater.get_settings_service",
+        lambda: settings,
+    )
+    ok, detail = update_vk_wall_price_sync(api=api, text="NEW PRICE")
+    assert ok, detail
+    assert "выключен" in detail
+    assert api.calls == []
+    assert settings.saved == []
+
+
+def _raise_if_vk_used():
+    raise AssertionError("VK token must not be used")
+
+
+def test_disabled_wall_price_status_does_not_query_vk(monkeypatch):
+    settings = FakeSettings(enabled=False)
+    monkeypatch.setattr(
+        "app.workers.vk.wall_price_updater.get_settings_service",
+        lambda: settings,
+    )
+    monkeypatch.setattr(
+        "app.workers.vk.wall_price_updater.community_token",
+        lambda: (_raise_if_vk_used()),
+    )
+    text = describe_vk_wall_price_status()
+    assert "Автопрайс стены ВК: выкл" in text
+    assert "приостановлено" in text
+
+
+def test_reports_keyboard_has_vk_wall_price_toggle():
+    on_kb = get_settings_reports_keyboard(vk_wall_price_enabled=True)
+    off_kb = get_settings_reports_keyboard(vk_wall_price_enabled=False)
+    on_texts = [btn.text for row in on_kb.inline_keyboard for btn in row]
+    off_texts = [btn.text for row in off_kb.inline_keyboard for btn in row]
+    callbacks = [btn.callback_data for row in on_kb.inline_keyboard for btn in row]
+    assert "🟢 Автопрайс стены ВК" in on_texts
+    assert "🔴 Автопрайс стены ВК" in off_texts
+    assert "settings_toggle_vk_wall_price" in callbacks

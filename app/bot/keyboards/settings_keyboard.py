@@ -33,11 +33,19 @@ def get_settings_channels_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
-def get_settings_reports_keyboard(*, battery_percent_enabled: bool = True) -> InlineKeyboardMarkup:
+def get_settings_reports_keyboard(
+    *,
+    battery_percent_enabled: bool = True,
+    vk_wall_price_enabled: bool = True,
+) -> InlineKeyboardMarkup:
     buttons = [
         [InlineKeyboardButton(
             text=("🟢" if battery_percent_enabled else "🔴") + " АКБ % в каталоге б/у",
             callback_data="settings_toggle_used_catalog_battery",
+        )],
+        [InlineKeyboardButton(
+            text=("🟢" if vk_wall_price_enabled else "🔴") + " Автопрайс стены ВК",
+            callback_data="settings_toggle_vk_wall_price",
         )],
         [InlineKeyboardButton(text="📊 VK: получатели отчёта", callback_data="settings_edit_report_vk_report_user_ids")],
         [InlineKeyboardButton(text="🆕 ID сообщений «Наличие» (прайс ТГ)", callback_data="settings_edit_report_availability_message_ids")],

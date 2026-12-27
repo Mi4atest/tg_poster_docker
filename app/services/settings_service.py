@@ -546,6 +546,12 @@ class SettingsService:
     def set_vk_channel_price_links_enabled(self, enabled: bool) -> None:
         self.update({"vk_channel_price": {"links_enabled": bool(enabled)}})
 
+    def is_vk_wall_price_enabled(self) -> bool:
+        return bool(self.get_vk_wall_price_config().get("enabled", True))
+
+    def set_vk_wall_price_enabled(self, enabled: bool) -> None:
+        self.set_vk_wall_price_binding(enabled=bool(enabled))
+
     def get_vk_wall_price_config(self) -> Dict[str, Any]:
         data = dict(self.get_all().get("vk_wall_price") or {})
         defaults = DEFAULT_SETTINGS["vk_wall_price"]
